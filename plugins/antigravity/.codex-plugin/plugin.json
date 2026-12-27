@@ -8,6 +8,8 @@
   "interface": {
     "displayName": "Antigravity",
     "shortDescription": "Review Git changes with Antigravity",
+    "logo": "./assets/antigravity.svg",
+    "composerIcon": "./assets/antigravity.svg",
     "category": "Developer Tools"
   }
 }

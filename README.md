@@ -35,16 +35,24 @@ Use `agy login` if you need to sign in. Model access and usage limits depend on 
 
 ## Install in Codex
 
+If you installed the preview from `antigravity-local`, remove that plugin and
+marketplace before installing from the new source. Skip this step for fresh installs.
+
+```sh
+codex plugin remove antigravity@antigravity-local
+codex plugin marketplace remove antigravity-local
+```
+
 ### From GitHub
 
 Run this command from any directory to install directly from GitHub.
 
 ```sh
-codex plugin marketplace add https://github.com/egoisticdesire/antigravity-plugin-codex.git && codex plugin add antigravity@antigravity-local
+codex plugin marketplace add https://github.com/egoisticdesire/antigravity-plugin-codex.git && codex plugin add antigravity@antigravity-plugin-codex
 ```
 
 The first command registers the Git repository as a marketplace. The second
-installs the plugin by its declared ID. The marketplace name `antigravity-local`
+installs the plugin by its declared ID. The marketplace name `antigravity-plugin-codex`
 is the same for GitHub and local installs. Choose one source per profile.
 
 ### From a local checkout
@@ -53,7 +61,7 @@ Run both commands from the repository root, where the [marketplace manifest](./.
 
 ```sh
 codex plugin marketplace add .
-codex plugin add antigravity@antigravity-local
+codex plugin add antigravity@antigravity-plugin-codex
 ```
 
 ### Verify the installation
@@ -74,8 +82,8 @@ to see which are available to your account.
 For a Git marketplace, refresh the checkout and reinstall the plugin.
 
 ```sh
-codex plugin marketplace upgrade antigravity-local
-codex plugin add antigravity@antigravity-local
+codex plugin marketplace upgrade antigravity-plugin-codex
+codex plugin add antigravity@antigravity-plugin-codex
 ```
 
 For a local checkout, update the source files and repeat only the second command.
@@ -84,8 +92,8 @@ Codex copies the package into its cache. Open a fresh session after updating.
 To uninstall the plugin and remove this marketplace registration, run
 
 ```sh
-codex plugin remove antigravity@antigravity-local
-codex plugin marketplace remove antigravity-local
+codex plugin remove antigravity@antigravity-plugin-codex
+codex plugin marketplace remove antigravity-plugin-codex
 ```
 
 Remove the old registration before switching between a Git and a local source.
@@ -332,3 +340,5 @@ This fork adapts the MCP server from [codex-plugin-antigravity](https://github.c
 and Git and process handling from [codex-plugin-claude](https://github.com/egoisticdesire/codex-plugin-claude).
 Both descend from [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc).
 See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+
+The [Antigravity icon](https://antigravity.google/press/) belongs to Google. This unofficial plugin is independent of Google.

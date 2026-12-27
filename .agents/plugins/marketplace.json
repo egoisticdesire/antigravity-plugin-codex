@@ -1,5 +1,5 @@
 {
-  "name": "antigravity-local",
+  "name": "antigravity-plugin-codex",
   "interface": { "displayName": "Antigravity for Codex" },
   "plugins": [
     {

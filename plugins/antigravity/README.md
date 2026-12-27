@@ -7,16 +7,24 @@ unless the caller supplies overrides.
 
 ## Install and update
 
+If you installed the preview from `antigravity-local`, remove that plugin and
+marketplace before installing from the new source. Skip this step for fresh installs.
+
+```sh
+codex plugin remove antigravity@antigravity-local
+codex plugin marketplace remove antigravity-local
+```
+
 Codex needs Node.js 20+, Git and `agy` on its PATH. Run `agy login` if needed.
 Install directly from GitHub with
 
 ```sh
-codex plugin marketplace add https://github.com/egoisticdesire/antigravity-plugin-codex.git && codex plugin add antigravity@antigravity-local
+codex plugin marketplace add https://github.com/egoisticdesire/antigravity-plugin-codex.git && codex plugin add antigravity@antigravity-plugin-codex
 ```
 
 For a local checkout, run `codex plugin marketplace add .` at the repository
-root instead of registering the URL, then run `codex plugin add antigravity@antigravity-local`.
-For updates from Git, run `codex plugin marketplace upgrade antigravity-local`
+root instead of registering the URL, then run `codex plugin add antigravity@antigravity-plugin-codex`.
+For updates from Git, run `codex plugin marketplace upgrade antigravity-plugin-codex`
 before repeating the plugin add command. Open a new session after installation.
 
 ## First review
@@ -42,8 +50,10 @@ Use fresh conversations for independent reviews.
 ## Uninstall
 
 ```sh
-codex plugin remove antigravity@antigravity-local
-codex plugin marketplace remove antigravity-local
+codex plugin remove antigravity@antigravity-plugin-codex
+codex plugin marketplace remove antigravity-plugin-codex
 ```
 
 See the [changelog](./CHANGELOG.md), [license](./LICENSE) and [attribution](./NOTICE).
+
+The [Antigravity icon](https://antigravity.google/press/) belongs to Google. This unofficial plugin is independent of Google.
