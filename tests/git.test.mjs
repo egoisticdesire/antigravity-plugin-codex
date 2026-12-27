@@ -1,4 +1,4 @@
-// Modified from openai/codex-plugin-cc for Google Antigravity.
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,8 +10,8 @@ import {
   ensureGitRepository,
   getWorkingTreeState,
   resolveReviewTarget
-} from "../plugins/codex/scripts/lib/git.mjs";
-import { initGitRepo, makeTempDir, run, writeExecutable } from "./helpers.mjs";
+} from "../plugins/antigravity/scripts/lib/git.mjs";
+import { initGitRepo, makeTempDir, run, runGitSetup, writeExecutable } from "./helpers.mjs";
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
   const cwd = makeTempDir();
@@ -101,7 +101,7 @@ test("resolveReviewTarget requires an explicit base when no default branch can b
 
   assert.throws(
     () => resolveReviewTarget(cwd, {}),
-    /Unable to detect the repository default branch\. Pass --base <ref> or use --scope working-tree\./
+    /Unable to detect the repository default branch\. Set base to a Git ref or scope to working-tree\./
   );
 });
 
@@ -311,23 +311,21 @@ test("ensureGitRepository rejects missing directories and collectReviewContext e
 
 test("detectDefaultBranch retains origin/<branch> without local branch and resolveReviewTarget checks repoRoot and base refs", () => {
   const bareOrigin = makeTempDir();
-  run("git", ["init", "--bare", "-b", "main"], { cwd: bareOrigin });
+  runGitSetup(["init", "--bare", "-b", "main"], bareOrigin);
 
   const seed = makeTempDir();
   initGitRepo(seed);
   fs.writeFileSync(path.join(seed, "app.js"), "console.log('init');\n");
-  run("git", ["add", "app.js"], { cwd: seed });
-  run("git", ["commit", "-m", "init"], { cwd: seed });
-  run("git", ["remote", "add", "origin", bareOrigin], { cwd: seed });
-  run("git", ["push", "-u", "origin", "main"], { cwd: seed });
+  runGitSetup(["add", "app.js"], seed);
+  runGitSetup(["commit", "-m", "init"], seed);
+  runGitSetup(["push", bareOrigin, "main"], seed);
 
   const work = makeTempDir();
   initGitRepo(work);
-  run("git", ["remote", "add", "origin", bareOrigin], { cwd: work });
-  run("git", ["fetch", "origin"], { cwd: work });
-  run("git", ["checkout", "-B", "feature/work", "origin/main"], { cwd: work });
-  run("git", ["branch", "-D", "main"], { cwd: work });
-  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd: work });
+  runGitSetup(["remote", "add", "origin", bareOrigin], work);
+  runGitSetup(["fetch", "origin"], work);
+  runGitSetup(["checkout", "-B", "feature/work", "origin/main"], work);
+  runGitSetup(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], work);
 
   assert.equal(detectDefaultBranch(work), "origin/main");
 
@@ -341,7 +339,7 @@ test("detectDefaultBranch retains origin/<branch> without local branch and resol
   assert.throws(() => resolveReviewTarget(work, { base: "--all" }), /Invalid Git base reference/);
 });
 
-test("resolveReviewTarget ignores working tree for --base and collectReviewContext disables git filter drivers", () => {
+test("resolveReviewTarget ignores working tree for explicit base and collectReviewContext disables git filter drivers", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
   fs.writeFileSync(path.join(cwd, "note.txt"), "hello\n", "utf8");
@@ -459,4 +457,174 @@ test("git hardening preserves global filters, blocks '=' driver names, and disab
   const branchContext = collectReviewContext(gpgRepo, resolveReviewTarget(gpgRepo, { base: baseSha }));
   assert.match(branchContext.content, /signed/);
   assert.equal(fs.existsSync(markerFile), false);
+});
+
+test("dirty submodules select working-tree review and identify paths for inspection", () => {
+  const repo = makeTempDir();
+  const source = makeTempDir();
+  initGitRepo(repo);
+  initGitRepo(source);
+  fs.writeFileSync(path.join(source, "tracked.txt"), "original");
+  runGitSetup(["add", "tracked.txt"], source);
+  runGitSetup(["commit", "-m", "base"], source);
+  const name = "nested module";
+  runGitSetup(["submodule", "add", source, name], repo);
+  runGitSetup(["commit", "-m", "add submodule"], repo);
+  assert.equal(resolveReviewTarget(repo).mode, "branch");
+  fs.writeFileSync(path.join(repo, name, "tracked.txt"), "modified");
+  assert.equal(resolveReviewTarget(repo).mode, "working-tree");
+  const context = collectReviewContext(repo, { mode: "working-tree" });
+  assert.deepEqual(context.changedFiles, [name]);
+  assert.match(context.content, /nested module/);
+  assert.match(context.collectionGuidance, /submodule/i);
+
+  const child = path.join(repo, name);
+  runGitSetup(["-c", "user.name=Test", "-c", "user.email=tests@example.com", "commit", "-am", "advance"], child);
+  const target = { mode: "working-tree" };
+  const unstaged = collectReviewContext(repo, target);
+  assert.match(unstaged.content, /Subproject commit/);
+  assert.match(unstaged.collectionGuidance, /between the old and new submodule commits/);
+  runGitSetup(["add", name], repo);
+  const staged = collectReviewContext(repo, target);
+  assert.match(staged.content, /Subproject commit/);
+  assert.match(staged.collectionGuidance, /between the old and new submodule commits/);
+  const summary = collectReviewContext(repo, target, { includeDiff: false });
+  assert.match(summary.collectionGuidance, /between the old and new submodule commits/);
+});
+
+test("a tracked embedded repository without .gitmodules contributes local changes", () => {
+  const repo = makeTempDir();
+  const nested = path.join(repo, "embedded");
+  initGitRepo(repo);
+  fs.mkdirSync(nested);
+  initGitRepo(nested);
+  fs.writeFileSync(path.join(nested, "tracked.txt"), "original");
+  runGitSetup(["add", "tracked.txt"], nested);
+  runGitSetup(["commit", "-m", "base"], nested);
+  runGitSetup(["add", "embedded"], repo);
+  runGitSetup(["commit", "-m", "track gitlink"], repo);
+  fs.writeFileSync(path.join(nested, "tracked.txt"), "modified");
+  assert.equal(resolveReviewTarget(repo).mode, "working-tree");
+  assert.deepEqual(collectReviewContext(repo, { mode: "working-tree" }).changedFiles, ["embedded"]);
+});
+
+test("automatic review handles an index listing larger than the Git output buffer", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const blob = run("git", ["hash-object", "-w", "--stdin"], { cwd, input: "" });
+  assert.equal(blob.status, 0, blob.stderr);
+  // 170,000 SHA-1 stage records with 50-byte names exceed 16 MiB without creating files.
+  const paths = Array.from({ length: 170000 }, (_, i) => String(i).padStart(50, "0"));
+  const prefix = `100644 ${blob.stdout.trim()}\t`;
+  const indexed = run("git", ["update-index", "--index-info"], {
+    cwd, input: paths.map((name) => prefix + name + "\n").join("")
+  });
+  assert.equal(indexed.status, 0, indexed.stderr);
+  const skipped = run("git", ["update-index", "--skip-worktree", "--stdin"], {
+    cwd, input: paths.join("\n") + "\n"
+  });
+  assert.equal(skipped.status, 0, skipped.stderr);
+  runGitSetup(["commit", "-q", "-m", "base"], cwd);
+  fs.writeFileSync(path.join(cwd, "new.txt"), "added");
+  const target = resolveReviewTarget(cwd);
+  assert.equal(target.mode, "working-tree");
+  assert.deepEqual(collectReviewContext(cwd, target).changedFiles, ["new.txt"]);
+});
+
+test("Git root keeps trailing spaces adjacent to a sibling", {skip:process.platform==="win32"}, () => {
+  const parent = makeTempDir();
+  for (const name of ["app", "app "]) {
+    const root = path.join(parent, name);
+    fs.mkdirSync(root);
+    initGitRepo(root);
+    fs.writeFileSync(path.join(root, "value"), name === "app" ? "sibling" : "expected");
+  }
+  const cwd = path.join(parent, "app ");
+  assert.equal(fs.realpathSync(ensureGitRepository(cwd)), fs.realpathSync(cwd));
+  assert.match(collectReviewContext(cwd, {mode:"working-tree"}).content, /expected/);
+});
+
+test("rejects lossy Git text", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "file"), Buffer.from([0xe9, 10]));
+  runGitSetup(["add", "file"], cwd);
+  assert.throws(() => collectReviewContext(cwd, {mode:"working-tree"}), /UTF-8/);
+});
+
+test("Git settings cannot hide gitlink renames from a mixed branch review", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  runGitSetup(["commit", "--allow-empty", "-m", "root"], cwd);
+  const oid = run("git", ["rev-parse", "HEAD"], {cwd}).stdout.trim();
+  const addLink = name => runGitSetup(["update-index", "--add", "--cacheinfo", "160000", oid, name], cwd);
+  addLink("old");
+  runGitSetup(["commit", "-m", "base"], cwd);
+  runGitSetup(["update-index", "--force-remove", "old"], cwd);
+  addLink("new");
+  fs.writeFileSync(path.join(cwd, "file"), "ordinary");
+  runGitSetup(["add", "file"], cwd);
+  runGitSetup(["commit", "-m", "rename"], cwd);
+  for (const ignore of ["all", "none"]) {
+    runGitSetup(["config", "diff.ignoreSubmodules", ignore], cwd);
+    runGitSetup(["config", "color.ui", "always"], cwd);
+    const target = {mode:"branch",baseRef:"HEAD~1"};
+    assert.equal(collectReviewContext(cwd, target).incomplete, true);
+    assert.equal(collectReviewContext(cwd, target, {includeDiff:true}).incomplete, true);
+  }
+});
+
+test("an untracked parent swapped during open cannot supply external text", {skip:process.platform==="win32"}, t => {
+  const cwd = fs.realpathSync(makeTempDir());
+  initGitRepo(cwd);
+  const dir = path.join(cwd, "folder");
+  const outside = makeTempDir();
+  fs.mkdirSync(dir);
+  const target = path.join(dir, "config");
+  fs.writeFileSync(target, "expected");
+  fs.writeFileSync(path.join(outside, "config"), "external fixture");
+  const open = fs.openSync;
+  let swapped = false;
+  t.mock.method(fs, "openSync", (file, ...args) => {
+    if (!swapped && file === target) {
+      swapped = true;
+      fs.renameSync(dir, dir + "-saved");
+      fs.symlinkSync(outside, dir);
+    }
+    return open(file, ...args);
+  });
+  const review = collectReviewContext(cwd, {mode:"working-tree"});
+  assert.ok(swapped);
+  assert.doesNotMatch(review.content, /external fixture/);
+  assert.equal(review.incomplete, true);
+});
+
+test("a tag named main cannot shadow the default branch", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  runGitSetup(["commit", "--allow-empty", "-m", "base"], cwd);
+  runGitSetup(["tag", "main"], cwd);
+  fs.writeFileSync(path.join(cwd, "base"), "unrelated");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","shared"],cwd);
+  runGitSetup(["checkout","-b","feature"],cwd);
+  fs.writeFileSync(path.join(cwd, "change"), "feature");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","feature"],cwd);
+  assert.deepEqual(collectReviewContext(cwd, resolveReviewTarget(cwd)).changedFiles, ["change"]);
+  runGitSetup(["config","core.warnAmbiguousRefs","false"],cwd);
+  const review = base => collectReviewContext(cwd, resolveReviewTarget(cwd, {base}));
+  assert.throws(() => review("main"), /ambiguous/);
+  assert.deepEqual(review("refs/heads/main").changedFiles, ["change"]);
+  assert.deepEqual(review("HEAD~1").changedFiles, ["change"]);
+});
+
+test("nested core.worktree cannot redirect review to an enclosing repository", () => {
+  const outer = makeTempDir();
+  const inner = path.join(outer, "inner");
+  fs.mkdirSync(inner);
+  initGitRepo(outer);
+  initGitRepo(inner);
+  runGitSetup(["config", "core.worktree", "../.."], inner);
+  assert.throws(() => ensureGitRepository(inner), /different Git directory/);
 });

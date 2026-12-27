@@ -1,4 +1,4 @@
-// Modified from openai/codex-plugin-cc for Google Antigravity.
+// Modified from openai/codex-plugin-cc for codex-plugin-claude.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -12,7 +12,7 @@ import {
   resolveWindowsSystemCommand,
   runCommand,
   terminateProcessTree
-} from "../plugins/codex/scripts/lib/process.mjs";
+} from "../plugins/antigravity/scripts/lib/process.mjs";
 import { makeTempDir } from "./helpers.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
@@ -66,7 +66,7 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.match(outcome.result.stdout, /not found/i);
 });
 
-test("terminateProcessTree treats localized Windows exit 128 as stopped and passes shell: false", () => {
+test("terminateProcessTree treats Windows exit 128 as stopped and passes shell: false", () => {
   let seenOptions = null;
   const outcome = terminateProcessTree(4321, {
     platform: "win32",
@@ -77,7 +77,7 @@ test("terminateProcessTree treats localized Windows exit 128 as stopped and pass
         args,
         status: 128,
         signal: null,
-        stdout: "FEHLER: Prozess nicht gefunden.",
+        stdout: "Process unavailable.",
         stderr: "",
         error: null
       };
@@ -278,4 +278,22 @@ test("getProcessIdentity normalizes locale/timezone and distinguishes spawn erro
     }),
     null
   );
+});
+
+test("POSIX rejects checkout-relative Git PATH entries", {skip:process.platform==="win32"}, () => {
+  const env = {PATH:":.:bin"};
+  assert.equal(resolveTrustedCommand("git",env),null);
+  assert.equal(buildSpawnSpec("git",[],{env}).missing,true);
+});
+
+test("an explicit Windows agy.exe lookup skips earlier batch wrappers", () => {
+  const wrappers = makeTempDir();
+  const native = makeTempDir();
+  const shim = path.join(wrappers,"agy.cmd");
+  const executable = path.join(native,"agy.exe");
+  fs.writeFileSync(shim,"");
+  fs.writeFileSync(executable,"");
+  const env = {PATH:[wrappers,native].join(";"), PATHEXT:".EXE;.CMD"};
+  assert.equal(resolveTrustedCommand("agy",env,wrappers,"win32").toLowerCase(),shim.toLowerCase());
+  assert.equal(resolveTrustedCommand("agy.exe",env,wrappers,"win32"),executable);
 });

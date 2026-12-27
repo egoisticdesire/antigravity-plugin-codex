@@ -18,3 +18,8 @@ Unofficial Antigravity Adaptation Notice:
 codex-plugin-antigravity is an unofficial community adaptation for Google Antigravity,
 derived from openai/codex-plugin-cc under the Apache License, Version 2.0.
 Not affiliated with or endorsed by OpenAI.
+
+Antigravity for Codex is an independent adaptation of codex-plugin-antigravity
+with Git and process handling from codex-plugin-claude. It replaces the
+Codex backend with Antigravity CLI and provides a Codex plugin and audit tools.
+Not affiliated with or endorsed by Google or OpenAI.

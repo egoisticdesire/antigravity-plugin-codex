@@ -1,4 +1,4 @@
-// Modified from openai/codex-plugin-cc for Google Antigravity.
+// Modified from openai/codex-plugin-cc for antigravity-plugin-codex.
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -23,22 +23,22 @@ function makeVersionFixture() {
   const root = makeTempDir();
 
   writeJson(path.join(root, "package.json"), {
-    name: "codex-plugin-antigravity",
+    name: "antigravity-plugin-codex",
     version: "1.0.2"
   });
   writeJson(path.join(root, "package-lock.json"), {
-    name: "codex-plugin-antigravity",
+    name: "antigravity-plugin-codex",
     version: "1.0.2",
     lockfileVersion: 3,
     packages: {
       "": {
-        name: "codex-plugin-antigravity",
+        name: "antigravity-plugin-codex",
         version: "1.0.2"
       }
     }
   });
-  writeJson(path.join(root, "plugins", "codex", "plugin.json"), {
-    name: "codex",
+  writeJson(path.join(root, "plugins", "antigravity", ".codex-plugin", "plugin.json"), {
+    name: "antigravity",
     version: "1.0.2"
   });
 
@@ -56,13 +56,13 @@ test("bump-version updates every release manifest", () => {
   assert.equal(readJson(path.join(root, "package.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).version, "1.2.3");
   assert.equal(readJson(path.join(root, "package-lock.json")).packages[""].version, "1.2.3");
-  assert.equal(readJson(path.join(root, "plugins", "codex", "plugin.json")).version, "1.2.3");
+  assert.equal(readJson(path.join(root, "plugins", "antigravity", ".codex-plugin", "plugin.json")).version, "1.2.3");
 });
 
 test("bump-version check mode reports stale metadata", () => {
   const root = makeVersionFixture();
   writeJson(path.join(root, "package.json"), {
-    name: "codex-plugin-antigravity",
+    name: "antigravity-plugin-codex",
     version: "1.0.3"
   });
 
@@ -71,13 +71,13 @@ test("bump-version check mode reports stale metadata", () => {
   });
 
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /plugins\/codex\/plugin\.json version/);
+  assert.match(result.stderr, /plugins\/antigravity\/\.codex-plugin\/plugin\.json version/);
   assert.match(result.stderr, /package-lock\.json version/);
 });
 
 test("bump-version leaves earlier manifests untouched when a later manifest fails to read", () => {
   const root = makeVersionFixture();
-  fs.unlinkSync(path.join(root, "plugins", "codex", "plugin.json"));
+  fs.unlinkSync(path.join(root, "plugins", "antigravity", ".codex-plugin", "plugin.json"));
 
   const result = run("node", [SCRIPT, "--root", root, "9.9.9"], {
     cwd: ROOT

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Modified from openai/codex-plugin-cc for Google Antigravity.
+// Modified from openai/codex-plugin-cc for antigravity-plugin-codex.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -40,7 +40,7 @@ const TARGETS = [
     ]
   },
   {
-    file: "plugins/codex/plugin.json",
+    file: "plugins/antigravity/.codex-plugin/plugin.json",
     values: [
       {
         label: "version",
@@ -147,7 +147,7 @@ function checkVersions(root, expectedVersion) {
   return mismatches;
 }
 
-/** Updates all versioned manifests atomically after reading and validating every target first. */
+/** Updates all versioned manifests after reading and validating every target first. */
 function bumpVersion(root, version) {
   const preparedUpdates = [];
 

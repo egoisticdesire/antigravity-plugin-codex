@@ -1,736 +1,445 @@
-// Modified from openai/codex-plugin-cc for Google Antigravity.
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
-import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { resolveTrustedCommand } from "../plugins/antigravity/scripts/lib/process.mjs";
+import { initGitRepo, makeTempDir, run, runGitSetup, writeExecutable } from "./helpers.mjs";
 
-import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
-import { canConnectLocalSockets, initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { clearBrokerSession, loadBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
-import { listJobs, saveState, writeJobFile } from "../plugins/codex/scripts/lib/state.mjs";
+const fixtureGit = resolveTrustedCommand("git");
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MCP_SERVER = path.join(ROOT, "plugins", "codex", "scripts", "mcp-server.mjs");
-
-// Isolate global plugin state (including threadMode config) from the user's host environment.
-delete process.env.PLUGIN_DATA;
-delete process.env.CODEX_COMPANION_APP_SERVER_ENDPOINT;
-process.env.CODEX_PLUGIN_DATA = makeTempDir();
-
-/** Starts the MCP server over stdio and returns a JSON-RPC client for tests. */
-function startMcpHarness(env, cwd = ROOT) {
-  const child = spawn(process.execPath, [MCP_SERVER], {
-    cwd,
-    env,
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-
-  let buffer = "";
-  let nextId = 1;
-  const pending = new Map();
-  const notifications = [];
-  const rawResponses = [];
-  const rawBatches = [];
-  let stderr = "";
-
-  const exitPromise = new Promise((resolve) => {
-    child.on("exit", (code, signal) => {
-      for (const entry of pending.values()) {
-        entry.reject(new Error(`MCP server exited unexpectedly (${code ?? signal})`));
-      }
-      pending.clear();
-      resolve({ code, signal });
-    });
-  });
-
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    buffer += chunk;
-    let idx = buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      idx = buffer.indexOf("\n");
-      if (!line) {
-        continue;
-      }
-      const message = JSON.parse(line);
-      if (Array.isArray(message)) {
-        rawBatches.push(message);
-      } else if (message.id !== undefined && message.id !== null) {
-        rawResponses.push(message);
-        const handler = pending.get(message.id);
-        if (handler) {
-          pending.delete(message.id);
-          handler.resolve(message);
-        }
-      } else {
-        notifications.push(message);
-      }
-    }
-  });
-
-  function sendRaw(message) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
-
-  function request(method, params = {}) {
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      sendRaw({ jsonrpc: "2.0", id, method, params });
-    });
-  }
-
-  function notify(method, params = {}) {
-    sendRaw({ jsonrpc: "2.0", method, params });
-  }
-
-  async function close() {
-    if (!child.stdin.writableEnded) {
-      child.stdin.end();
-    }
-    return exitPromise;
-  }
-
-  return {
-    child,
-    notifications,
-    rawResponses,
-    rawBatches,
-    getStderr: () => stderr,
-    request,
-    notify,
-    sendRaw,
-    close
+function client(t, env = {}) {
+  assert.ok(fixtureGit, "Git is required for MCP tests.");
+  const cwd = makeTempDir();
+  const bin = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(bin, "package.json"), JSON.stringify({type:"module"}));
+  writeExecutable(path.join(bin, "agy"), fs.readFileSync(new URL("./fake-agy.mjs", import.meta.url)));
+  const fixtureEnv = {
+    HOME:bin, ...env, FIXTURE_GIT:fixtureGit,
+    PATH:[bin, env.PATH, path.dirname(fixtureGit), path.dirname(process.execPath), "/usr/bin", "/bin"].filter(Boolean).join(path.delimiter),
+    GIT_ATTR_NOSYSTEM:"1", XDG_CONFIG_HOME:bin, GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL
   };
+  assert.equal(resolveTrustedCommand("agy", fixtureEnv), path.join(bin,"agy"), "The fake CLI must be executable.");
+  const child = spawn(process.execPath, ["plugins/antigravity/scripts/mcp-server.mjs"], {
+    env: fixtureEnv,
+    stdio: ["pipe", "pipe", "inherit"]
+  });
+  const pending = new Map();
+  let serial = 0;
+  const closed = new Promise(resolve => child.once("close", resolve));
+  t.after(async () => {
+    child.stdin.end();
+    await closed;
+    for (const dir of [cwd, bin]) fs.rmSync(dir, {recursive:true, force:true});
+  });
+  createInterface({input:child.stdout}).on("line", line => {
+    const {id, result, error} = JSON.parse(line);
+    pending.get(id)?.(result ?? error);
+    pending.delete(id);
+  });
+  function request(method, params) {
+    const id = ++serial;
+    return new Promise(resolve => {
+      pending.set(id, resolve);
+      child.stdin.write(JSON.stringify({jsonrpc:"2.0", id, method, params}) + "\n");
+    });
+  }
+  async function call(name, args = {}, failed = false) {
+    const result = await request("tools/call", {name:"antigravity_" + name, arguments:args});
+    assert.equal(Boolean(result.isError), failed, JSON.stringify(result));
+    return failed ? result.content[0].text : JSON.parse(result.content[0].text);
+  }
+  return {cwd, request, call, child};
 }
 
-test("mcp-server exposes all 8 tools, handles errors safely, and shuts down broker on stdin close", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir);
-  initGitRepo(repo);
-  fs.mkdirSync(path.join(repo, "src"));
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const a = 1;\n");
-  run("git", ["add", "src/app.js"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "src", "app.js"), "export const a = 2;\n");
-
-  const harness = startMcpHarness(buildEnv(binDir), repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
-  });
-
-  const init = await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  assert.equal(init.result.protocolVersion, "2025-03-26");
-  assert.equal(init.result.serverInfo.name, "codex-companion");
-  harness.notify("notifications/initialized", {});
-
-  const pong = await harness.request("ping");
-  assert.deepEqual(pong.result, {});
-
-  const listed = await harness.request("tools/list");
-  assert.deepEqual(
-    listed.result.tools.map((tool) => tool.name),
-    [
-      "codex_setup",
-      "codex_review",
-      "codex_adversarial_review",
-      "codex_task",
-      "codex_resume_candidate",
-      "codex_status",
-      "codex_result",
-      "codex_cancel"
-    ]
-  );
-  const codexSetupTool = listed.result.tools.find((tool) => tool.name === "codex_setup");
-  assert.deepEqual(codexSetupTool.inputSchema.properties.threadMode.enum, [
-    "mark-read",
-    "unread",
-    "archive",
-    "ephemeral"
-  ]);
-  const codexTaskTool = listed.result.tools.find((tool) => tool.name === "codex_task");
-  assert.deepEqual(codexTaskTool.inputSchema.properties.effort.enum, [
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent"
-  ]);
-  assert.deepEqual(codexTaskTool.inputSchema.properties.threadMode.enum, [
-    "mark-read",
-    "unread",
-    "archive",
-    "ephemeral"
-  ]);
-
-  // Verify codex_setup.
-  const setupRes = await harness.request("tools/call", {
-    name: "codex_setup",
-    arguments: { cwd: repo }
-  });
-  assert.equal(setupRes.result.isError, false);
-  assert.match(setupRes.result.content[0].text, /Status: ready/);
-
-  // Verify foreground review and progress notifications.
-  const reviewRes = await harness.request("tools/call", {
-    name: "codex_review",
-    arguments: { cwd: repo },
-    _meta: { progressToken: "prog-review" }
-  });
-  assert.equal(reviewRes.result.isError, false);
-  assert.match(reviewRes.result.content[0].text, /No material issues found/);
-  assert.equal(
-    harness.notifications.some(
-      (n) => n.method === "notifications/progress" && n.params?.progressToken === "prog-review"
-    ),
-    true
-  );
-
-  // Verify adversarial review.
-  const advRes = await harness.request("tools/call", {
-    name: "codex_adversarial_review",
-    arguments: { cwd: repo, focus: "check empty state" }
-  });
-  assert.equal(advRes.result.isError, false);
-  assert.match(advRes.result.content[0].text, /Missing empty-state guard/);
-
-  // Verify codex_task in read-only mode, write mode, explicit threadId, and resumeLast.
-  const task1 = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "read-only diagnosis", sessionId: "mcp-sess-1" }
-  });
-  assert.equal(task1.result.isError, false);
-  const task1Text = task1.result.content[0].text;
-  assert.match(task1Text, /Handled the requested task/);
-  const threadMatch = task1Text.match(/Codex session ID: (\S+)/);
-  assert.ok(threadMatch, "expected Codex session ID in codex_task footer");
-  const thread1 = threadMatch[1];
-
-  const task2 = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "second fresh task", write: true, fresh: true, sessionId: "mcp-sess-1" }
-  });
-  assert.equal(task2.result.isError, false);
-  const thread2 = task2.result.content[0].text.match(/Codex session ID: (\S+)/)?.[1];
-  assert.ok(thread2 && thread2 !== thread1);
-
-  const resumeById = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, threadId: thread1, prompt: "continue thread 1", sessionId: "mcp-sess-1" }
-  });
-  assert.equal(resumeById.result.isError, false);
-  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.threadId, thread1);
-
-  const candidate = await harness.request("tools/call", {
-    name: "codex_resume_candidate",
-    arguments: { cwd: repo, sessionId: "mcp-sess-1" }
-  });
-  assert.equal(candidate.result.isError, false);
-  assert.match(candidate.result.content[0].text, /"available": true/);
-
-  const resumeLast = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, resumeLast: true, prompt: "follow up latest", sessionId: "mcp-sess-1" }
-  });
-  assert.equal(resumeLast.result.isError, false);
-  assert.match(resumeLast.result.content[0].text, /Resumed the prior run/);
-
-  // Unknown tools and invalid arguments return errors without crashing the server.
-  const unknownTool = await harness.request("tools/call", {
-    name: "codex_nonexistent",
-    arguments: { cwd: repo }
-  });
-  assert.equal(unknownTool.error.code, -32602);
-
-  const badArgs = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, extraField: true }
-  });
-  assert.equal(badArgs.result.isError, true);
-  assert.match(badArgs.result.content[0].text, /Unknown argument/);
-
-  const badEffort = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "invalid effort", effort: "turbo" }
-  });
-  assert.equal(badEffort.result.isError, true);
-  assert.match(
-    badEffort.result.content[0].text,
-    /must be one of: none, minimal, low, medium, high, xhigh, max, ultra, persistent\./
-  );
-
-  const ultraTask = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "deep check", effort: "ultra", fresh: true, sessionId: "mcp-sess-effort" }
-  });
-  assert.equal(ultraTask.result.isError, false);
-  assert.equal(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).lastTurnStart.effort, "ultra");
-
-  const stillAlive = await harness.request("ping");
-  assert.deepEqual(stillAlive.result, {});
-
-  const badVersionInit = await harness.request("initialize", {
-    protocolVersion: "2099-01-01",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  assert.equal(badVersionInit.result.protocolVersion, "2025-03-26");
-
-  // Closing stdin should shut down the broker and exit the MCP server cleanly with code 0.
-  const socketsAllowed = await canConnectLocalSockets();
-  await t.test("shared workspace broker is active before stdin closes", (sub) => {
-    if (!socketsAllowed) {
-      sub.skip("local Unix socket connect blocked by sandbox (EPERM)");
-      return;
-    }
-    assert.notEqual(loadBrokerSession(repo), null);
-  });
-  const exit = await harness.close();
-  assert.equal(exit.code, 0, harness.getStderr());
-  assert.equal(loadBrokerSession(repo), null);
-
-  // Foreground MCP tasks must record executionMode "in-process" with pid: null so cancel cannot kill the host server.
-  const trackedTask = listJobs(repo).find((job) => job.jobClass === "task");
-  assert.equal(trackedTask?.executionMode, "in-process");
-  assert.equal(trackedTask?.pid, null);
+const integration = { skip: process.platform === "win32", timeout: 15_000 };
+test("MCP checks the profile before submitting data and rejects unsupported pairs", integration, async t => {
+  const {request, call, cwd} = client(t);
+  assert.equal((await request("tools/list", {})).tools.length, 7);
+  const {profiles, profile} = await call("setup");
+  assert.equal(profiles.length, 23);
+  assert.deepEqual(profile, {model:null, effort:null});
+  assert.match(await call("setup", {model:"gemini-4-carbon-high", effort:"xhigh"}, true), /match/);
+  assert.match(await call("setup", {effort:"max"}, true), /one of/);
+  assert.match(await call("task", {cwd, prompt:"hi", shell:true}, true), /Unknown argument/);
+  const wrong = client(t, {WRONG_MODEL:"other"});
+  assert.match(await wrong.call("setup", {model:"gemini-4-neon-low"}, true), /Unexpected/);
 });
 
-test("mcp-server handles background review and concurrent codex_status/codex_cancel during slow task", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
-  initGitRepo(repo);
-  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
-  run("git", ["add", "README.md"], { cwd: repo });
-  run("git", ["commit", "-m", "init"], { cwd: repo });
-  fs.writeFileSync(path.join(repo, "README.md"), "hello updated\n");
+test("working tree, branch, and explicit follow-up stay scoped to the selected workspace", integration, async t => {
+  const {cwd,call} = client(t);
+  const file = path.join(cwd,"app.js");
+  fs.writeFileSync(file,"initial\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","initial"],cwd);
+  fs.writeFileSync(file,"committed\n");
+  runGitSetup(["commit","-am","change"],cwd);
+  fs.writeFileSync(file,"local\n");
+  fs.writeFileSync(path.join(cwd,"new.js"),"untracked text");
+  const job = await call("review",{cwd});
+  const result = await call("result",{cwd,jobId:job.jobId});
+  assert.match(result.response,/\+local/);
+  assert.match(result.response,/untracked text/);
+  const branch = await call("adversarial_review",{cwd,base:"HEAD~1",background:false});
+  assert.match(branch.response,/\+committed/);
+  assert.doesNotMatch(branch.response,/\+local|untracked text/);
+  assert.notEqual(result.conversationId,branch.conversationId);
+  const follow = {prompt:"explain",conversationId:result.conversationId,background:false};
+  assert.equal((await call("task",{cwd,...follow})).conversationId,result.conversationId);
+  assert.match(await call("task",{cwd:path.dirname(cwd),...follow},true),/Unknown conversation/);
+  assert.match(await call("status",{cwd:path.dirname(cwd),jobId:job.jobId},true),/Unknown job/);
+  fs.writeFileSync(path.join(cwd,"large"),Buffer.alloc(30000));
+  assert.match(await call("review",{cwd},true),/Incomplete/);
+});
 
-  const harness = startMcpHarness(buildEnv(binDir), repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
-  });
-
-  await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  harness.notify("notifications/initialized", {});
-
-  // Background review over MCP should return a jobId and finish cleanly.
-  const bgReview = await harness.request("tools/call", {
-    name: "codex_review",
-    arguments: { cwd: repo, background: true, sessionId: "mcp-bg" }
-  });
-  assert.equal(bgReview.result.isError, false);
-  const bgJobId = bgReview.result.content[0].text.match(/(review-[a-z0-9-]+)/)?.[1];
-  assert.ok(bgJobId);
-
-  const waitedStatus = await harness.request("tools/call", {
-    name: "codex_status",
-    arguments: { cwd: repo, jobId: bgJobId, wait: true, timeoutMs: 15000 }
-  });
-  assert.equal(waitedStatus.result.isError, false);
-  assert.match(waitedStatus.result.content[0].text, /completed/);
-
-  const bgResult = await harness.request("tools/call", {
-    name: "codex_result",
-    arguments: { cwd: repo, jobId: bgJobId }
-  });
-  assert.equal(bgResult.result.isError, false);
-  assert.match(bgResult.result.content[0].text, /No material issues found/);
-
-  // Slow background task with concurrent status polling and cancellation.
-  const slowBgTask = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "slow work", background: true, sessionId: "mcp-bg" }
-  });
-  const slowJobId = slowBgTask.result.content[0].text.match(/(task-[a-z0-9-]+)/)?.[1];
-  assert.ok(slowJobId);
-
-  // Wait for the task to enter queued or running state while verifying concurrent ping, notifications/cancelled, and status calls.
-  harness.sendRaw({
-    jsonrpc: "2.0",
-    id: 777,
-    method: "tools/call",
-    params: {
-      name: "codex_status",
-      arguments: { cwd: repo, jobId: slowJobId, wait: true, timeoutMs: 10000 }
-    }
-  });
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  harness.notify("notifications/cancelled", { requestId: 777 });
-
-  const [statusDuring, pingDuring] = await Promise.all([
-    harness.request("tools/call", {
-      name: "codex_status",
-      arguments: { cwd: repo, jobId: slowJobId }
-    }),
-    harness.request("ping")
-  ]);
-  assert.equal(statusDuring.result.isError, false);
-  assert.deepEqual(pingDuring.result, {});
-  assert.equal(
-    harness.rawResponses.some((entry) => entry.id === 777),
-    false
-  );
-
-  // Closing MCP stdin while a detached background job is still active must preserve the shared workspace broker.
-  const closeWhileActive = await harness.close();
-  assert.equal(closeWhileActive.code, 0, harness.getStderr());
-  const socketsAllowed = await canConnectLocalSockets();
-  await t.test("shared workspace broker remains active while detached background job runs", (sub) => {
-    if (!socketsAllowed) {
-      sub.skip("local Unix socket connect blocked by sandbox (EPERM)");
-      return;
-    }
-    assert.notEqual(loadBrokerSession(repo), null);
-  });
-  assert.equal(
-    harness.rawResponses.some((entry) => entry.id === 777),
-    false
-  );
-
-  const SCRIPT = path.join(ROOT, "plugins", "codex", "scripts", "codex-companion.mjs");
-  const cancelled = run("node", [SCRIPT, "cancel", slowJobId, "--cwd", repo, "--json"], {
-    cwd: repo,
-    env: buildEnv(binDir)
-  });
-  assert.equal(cancelled.status, 0, cancelled.stderr);
-  assert.equal(JSON.parse(cancelled.stdout).status, "cancelled");
-
-  const broker = loadBrokerSession(repo);
-  if (broker) {
-    if (broker.endpoint) {
-      await sendBrokerShutdown(broker.endpoint).catch(() => {});
-    }
-    teardownBrokerSession(broker);
-    clearBrokerSession(repo);
+test("cancellation leaves parallel jobs intact and failures never return a clean audit", integration, async t => {
+  const {cwd,call} = client(t);
+  const {jobId} = await call("task",{cwd,prompt:"STALL"});
+  assert.equal((await call("status",{cwd,jobId})).status,"running");
+  const done = await call("task",{cwd,prompt:"other",model:"gemini-pro-orchestrator",background:false});
+  assert.equal(done.status,"completed");
+  assert.equal(done.effort,null);
+  assert.equal((await call("cancel",{cwd,jobId})).status,"cancelled");
+  for (const prompt of ["TOOL_CALL","BAD_JSON","EXIT_ERROR"]) {
+    assert.match(await call("task",{cwd,prompt,background:false},true),/failed/);
   }
 });
 
-test("mcp-server rejects invalid JSON-RPC envelopes and aborts slow foreground codex_task on notifications/cancelled", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "interruptible-slow-task");
-  initGitRepo(repo);
-
-  const harness = startMcpHarness(buildEnv(binDir), repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
+for (const selection of [{}, {effort:"low"}, {model:"gemini-4-neon-low"}, {model:"gemini-4-neon-xhigh", effort:"xhigh"}]) {
+  test("agy receives only requested overrides " + JSON.stringify(selection), integration, async t => {
+    const {cwd, call} = client(t, {EXPECT_SELECTION:JSON.stringify([selection.model, selection.effort])});
+    const first = await call("task", {cwd, prompt:"first", background:false, ...selection});
+    assert.equal(first.status, "completed");
+    const next = await call("task", {cwd, prompt:"second", background:false, conversationId:first.conversationId});
+    assert.equal(next.status, "completed");
   });
+}
 
-  await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
+test("review preserves whitespace and accepts marker-like text in untracked documents", integration, async t => {
+  const {cwd, call} = client(t);
+  fs.writeFileSync(path.join(cwd, "notes.md"), "## Dirty Submodules\n(skipped: example)\nline  \n\n");
+  const result = await call("review", {cwd, background:false});
+  assert.match(result.response, /line  \n\n/);
+});
+
+test("tracked and untracked binary data cannot produce a partial review", integration, async t => {
+  const {cwd, call} = client(t);
+  const file = path.join(cwd, "data");
+  fs.writeFileSync(file, Buffer.concat([Buffer.alloc(5000, 65), Buffer.from([0])]));
+  assert.match(await call("review", {cwd}, true), /Incomplete/);
+  runGitSetup(["add", "data"], cwd);
+  assert.match(await call("review", {cwd}, true), /Incomplete/);
+});
+
+test("working tree snapshots preserve Git status columns and final diff whitespace", integration, async t => {
+  const {cwd, call} = client(t);
+  const file = path.join(cwd, "file");
+  fs.writeFileSync(file, "old\n");
+  runGitSetup(["add", "file"], cwd);
+  runGitSetup(["commit", "-m", "base"], cwd);
+  fs.writeFileSync(file, "new  \n");
+  const result = await call("review", {cwd, background:false});
+  assert.match(result.response, /## Git Status\n\n M file/);
+  assert.match(result.response, /\+new  \n/);
+});
+
+test("cancelling an unacknowledged background launch prevents submission", integration, async t => {
+  const receipt = path.join(makeTempDir(), "receipt");
+  const {cwd, call, child} = client(t, {RECEIPT:receipt});
+  const launch = {jsonrpc:"2.0", id:"launch", method:"tools/call", params:{name:"antigravity_task",arguments:{cwd,prompt:"cancel"}}};
+  const cancel = {jsonrpc:"2.0", method:"notifications/cancelled",params:{requestId:"launch"}};
+  child.stdin.write([launch, cancel].map(value => JSON.stringify(value)).join("\n")+"\n");
+  await call("task",{cwd,prompt:"control",background:false});
+  await call("setup");
+  assert.equal(fs.readFileSync(receipt,"utf8"), "received\n");
+});
+
+test("cancellation closes a pipe inherited by a descendant after CLI exit", integration, async t => {
+  const receipt = path.join(makeTempDir(), "receipt");
+  const {cwd,call} = client(t, {RECEIPT:receipt});
+  const {jobId} = await call("task",{cwd,prompt:"KEEP_PIPE"});
+  const deadline = Date.now() + 3000;
+  while (!fs.existsSync(receipt) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(receipt));
+  await call("setup");
+  const start = Date.now();
+  assert.equal((await call("cancel",{cwd,jobId})).status,"cancelled");
+  assert.ok(Date.now() - start < 2000);
+});
+
+test("original cwd still retrieves and cancels jobs after workspace removal", integration, async t => {
+  const {cwd,call} = client(t);
+  const task = await call("task",{cwd,prompt:"ok",background:false});
+  const active = await call("task",{cwd,prompt:"STALL"});
+  fs.renameSync(cwd, path.join(makeTempDir(), "moved"));
+  assert.equal((await call("result",{cwd,jobId:task.jobId})).status,"completed");
+  assert.equal((await call("cancel",{cwd,jobId:active.jobId})).status,"cancelled");
+});
+
+test("a slow Git collector cannot block MCP ping and can be cancelled", integration, async t => {
+  const bin = makeTempDir();
+  const marker = path.join(bin,"started");
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ntouch "$MARKER"\nsleep 4\nexit 1\n');
+  const {cwd,child,request} = client(t, {MARKER:marker,PATH:bin});
+  const launch = {jsonrpc:"2.0",id:"slow",method:"tools/call",params:{name:"antigravity_review",arguments:{cwd}}};
+  child.stdin.write(JSON.stringify(launch)+"\n");
+  const deadline = Date.now() + 3000;
+  while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve,10));
+  assert.ok(fs.existsSync(marker));
+  const start = Date.now();
+  await request("ping",{});
+  child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:"slow"}})+"\n");
+  assert.ok(Date.now() - start < 2000);
+});
+
+test("review refuses an unmerged modify/delete conflict", integration, async t => {
+  const {cwd,call} = client(t);
+  const file = path.join(cwd,"file");
+  fs.writeFileSync(file,"base");
+  runGitSetup(["add","file"],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["checkout","-b","change"],cwd);
+  fs.writeFileSync(file,"changed");
+  runGitSetup(["commit","-am","change"],cwd);
+  runGitSetup(["checkout","main"],cwd);
+  runGitSetup(["rm","file"],cwd);
+  runGitSetup(["commit","-m","delete"],cwd);
+  assert.equal(run("git", ["merge","change"], {cwd}).status, 1);
+  assert.match(run("git", ["ls-files","--unmerged"], {cwd}).stdout, /\tfile/);
+  assert.match(await call("review",{cwd},true),/unmerged/i);
+});
+
+test("a buffered launch can be cancelled before its batch response", integration, async t => {
+  const {cwd,child,request} = client(t);
+  const batch = new Promise(resolve => {
+    createInterface({input:child.stdout}).on("line", line => {
+      const reply = JSON.parse(line);
+      if (Array.isArray(reply)) resolve(reply);
+    });
   });
-  harness.notify("notifications/initialized", {});
-
-  harness.sendRaw({ jsonrpc: "1.0", id: 901, method: "ping" });
-  harness.sendRaw({ jsonrpc: "2.0", id: { nested: 1 }, method: "ping" });
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  const versionErr = harness.rawResponses.find((entry) => entry.id === 901);
-  assert.equal(versionErr?.error?.code, -32600);
-  const badIdErr = harness.notifications.find(
-    (entry) => entry.error?.code === -32600 && /request id/i.test(entry.error?.message ?? "")
-  );
-  assert.ok(badIdErr);
-
-  harness.sendRaw({
-    jsonrpc: "2.0",
-    id: 902,
-    method: "tools/call",
-    params: {
-      name: "codex_task",
-      arguments: { cwd: repo, prompt: "slow foreground work", write: true, sessionId: "mcp-cancel-fg" }
-    }
-  });
-
-  let runningJob = null;
-  for (let i = 0; i < 40; i += 1) {
-    runningJob = listJobs(repo).find((job) => job.sessionId === "mcp-cancel-fg" && job.status === "running");
-    if (runningJob) {
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  const launch = {jsonrpc:"2.0",id:"launch",method:"tools/call",params:{name:"antigravity_task",arguments:{cwd,prompt:"STALL"}}};
+  const slow = {...launch,id:"slow",params:{name:"antigravity_task",arguments:{cwd,prompt:"STALL",background:false}}};
+  child.stdin.write(JSON.stringify([launch,slow,{jsonrpc:"2.0",id:"control",method:"ping"}])+"\n");
+  await request("ping",{});
+  for (const requestId of ["launch","slow"]) {
+    child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId}})+"\n");
   }
-  assert.ok(runningJob, "expected foreground MCP task to enter running state");
-
-  harness.notify("notifications/cancelled", { requestId: 902 });
-  let cancelledJob = null;
-  for (let i = 0; i < 40; i += 1) {
-    cancelledJob = listJobs(repo).find((job) => job.id === runningJob.id);
-    if (cancelledJob?.status === "cancelled") {
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.equal(cancelledJob?.status, "cancelled");
-
-  const closeExit = await harness.close();
-  assert.equal(closeExit.code, 0, harness.getStderr());
-  assert.equal(
-    harness.rawResponses.some((entry) => entry.id === 902),
-    false
-  );
+  assert.deepEqual((await batch).map(item => item.id), ["control"]);
 });
 
-test("MCP server rejects id: null, handles JSON-RPC 2.0 batches, rejects missing cwd, and flags failed codex_result", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "review-ok");
-  initGitRepo(repo);
-
-  const harness = startMcpHarness(buildEnv(binDir), repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
-  });
-
-  await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  harness.notify("notifications/initialized", {});
-
-  harness.sendRaw({ jsonrpc: "2.0", id: null, method: "ping" });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  const nullIdErr = harness.notifications.find(
-    (entry) => entry.error?.code === -32600 && /request id/i.test(entry.error?.message ?? "")
-  );
-  assert.ok(nullIdErr);
-
-  // Notification-only batch must produce zero responses.
-  harness.sendRaw([{ jsonrpc: "2.0", method: "notifications/initialized" }]);
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(harness.rawBatches.length, 0);
-
-  // Empty batch returns a single -32600 error object.
-  harness.sendRaw([]);
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  const emptyBatchErr = harness.notifications.find(
-    (entry) => entry.error?.code === -32600 && /Invalid JSON-RPC request/i.test(entry.error?.message ?? "")
-  );
-  assert.ok(emptyBatchErr);
-
-  // Mixed batch returns one array with only request responses.
-  harness.sendRaw([
-    { jsonrpc: "2.0", id: 951, method: "ping" },
-    { jsonrpc: "2.0", method: "notifications/initialized" },
-    { jsonrpc: "2.0", id: 952, method: "unknown/method" }
-  ]);
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(harness.rawBatches.length, 1);
-  const batch = harness.rawBatches[0];
-  assert.equal(batch.length, 2);
-  assert.deepEqual(
-    batch.find((item) => item.id === 951)?.result,
-    {}
-  );
-  assert.equal(batch.find((item) => item.id === 952)?.error?.code, -32601);
-
-  const badCwdResponse = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: {
-      cwd: path.join(repo, "does-not-exist"),
-      prompt: "inspect"
-    }
-  });
-  assert.equal(badCwdResponse.result.isError, true);
-  assert.match(badCwdResponse.result.content[0].text, /Workspace directory does not exist/);
-
-  const failedJob = {
-    id: "task-failed-mcp",
-    kind: "task",
-    title: "Failed MCP Task",
-    jobClass: "task",
-    status: "failed",
-    phase: "failed",
-    workspaceRoot: repo,
-    errorMessage: "Build failed.",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    completedAt: "2026-01-01T00:00:05.000Z",
-    result: {
-      rawOutput: "Partial log."
-    }
-  };
-  writeJobFile(repo, failedJob.id, failedJob);
-  saveState(repo, {
-    version: 1,
-    config: { stopReviewGate: false },
-    jobs: [failedJob]
-  });
-
-  const failedResultResponse = await harness.request("tools/call", {
-    name: "codex_result",
-    arguments: {
-      cwd: repo,
-      jobId: "task-failed-mcp"
-    }
-  });
-  assert.equal(failedResultResponse.result.isError, true);
-  assert.match(failedResultResponse.result.content[0].text, /^Codex task failed: Build failed\./);
-  assert.match(failedResultResponse.result.content[0].text, /Partial output:\nPartial log\./);
-
-  const closeExit = await harness.close();
-  assert.equal(closeExit.code, 0, harness.getStderr());
+test("workspace follows OS semantics for a symlink followed by a parent segment", integration, async t => {
+  const {cwd,call} = client(t);
+  const second = makeTempDir();
+  initGitRepo(second);
+  fs.mkdirSync(path.join(second,"nested"));
+  fs.symlinkSync(path.join(second,"nested"), path.join(cwd,"link"));
+  fs.writeFileSync(path.join(second,"file"),"selected repository");
+  const result = await call("review",{cwd:cwd+"/link/..",background:false});
+  assert.match(result.response,/selected repository/);
+  assert.equal((await call("status",{cwd:second,jobId:result.jobId})).status,"completed");
+  assert.match(await call("status",{cwd,jobId:result.jobId},true),/Unknown job/);
 });
 
-test("MCP server rejects scalar params, batched initialize, and incomplete initialize params", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  installFakeCodex(binDir, "review-ok");
-  initGitRepo(repo);
-
-  const harness = startMcpHarness(buildEnv(binDir), repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
-  });
-
-  // Incomplete initialize params must fail with -32602.
-  const badInit = await harness.request("initialize", { protocolVersion: "2025-03-26" });
-  assert.equal(badInit.error?.code, -32602);
-
-  // Valid initialize succeeds.
-  const goodInit = await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  assert.equal(goodInit.result.protocolVersion, "2025-03-26");
-  harness.notify("notifications/initialized", {});
-
-  // Scalar params on ping must fail with -32602.
-  const scalarParamsResp = await harness.request("ping", "invalid-scalar");
-  assert.equal(scalarParamsResp.error?.code, -32602);
-
-  // Batched initialize must fail with -32600.
-  const batchesBefore = harness.rawBatches.length;
-  harness.sendRaw([
-    {
-      jsonrpc: "2.0",
-      id: 975,
-      method: "initialize",
-      params: { protocolVersion: "2025-03-26", clientInfo: { name: "batch", version: "1.0" } }
-    }
-  ]);
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(harness.rawBatches.length, batchesBefore + 1);
-  assert.equal(harness.rawBatches[batchesBefore][0]?.id, 975);
-  assert.equal(harness.rawBatches[batchesBefore][0]?.error?.code, -32600);
-
-  const closeExit = await harness.close();
-  assert.equal(closeExit.code, 0, harness.getStderr());
+test("Git collection ignores redirected config and disables lazy fetching", integration, async t => {
+  const bin = makeTempDir();
+  const log = path.join(bin,"git-env");
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\necho "$GIT_CONFIG|$GIT_NO_LAZY_FETCH" >> "$LOG"\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t, {GIT_CONFIG:"/dev/null", LOG:log, PATH:bin});
+  fs.writeFileSync(path.join(cwd,"file"), "text");
+  await call("review",{cwd,background:false});
+  assert.deepEqual([...new Set(fs.readFileSync(log,"utf8").trim().split("\n"))], ["|1"]);
 });
 
-test("MCP server supports global threadMode setup, per-run overrides, footers, and ephemeral resume conflicts", async (t) => {
-  const repo = makeTempDir();
-  const binDir = makeTempDir();
-  const pluginDataDir = makeTempDir();
-  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
-  installFakeCodex(binDir, "review-ok");
-  initGitRepo(repo);
-
-  const env = buildEnv(binDir);
-  delete env.PLUGIN_DATA;
-  env.CODEX_PLUGIN_DATA = pluginDataDir;
-
-  const harness = startMcpHarness(env, repo);
-  t.after(async () => {
-    if (harness.child.exitCode === null) {
-      harness.child.kill("SIGTERM");
-    }
-  });
-
-  await harness.request("initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "test-client", version: "1.0.0" }
-  });
-  harness.notify("notifications/initialized", {});
-
-  const setupRes = await harness.request("tools/call", {
-    name: "codex_setup",
-    arguments: { cwd: repo, threadMode: "archive" }
-  });
-  assert.equal(setupRes.result.isError, false);
-  assert.match(setupRes.result.content[0].text, /- default thread mode: archive/);
-  assert.match(setupRes.result.content[0].text, /Set the default thread mode to archive for all workspaces\./);
-
-  const archivedTask = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "archive this task", sessionId: "mcp-mode-sess" }
-  });
-  assert.equal(archivedTask.result.isError, false);
-  const archivedText = archivedTask.result.content[0].text;
-  const archivedThreadId = archivedText.match(/Codex session ID: (\S+)/)?.[1];
-  assert.ok(archivedThreadId);
-  assert.match(archivedText, new RegExp(`Resume with the plugin: /codex-rescue --thread-id ${archivedThreadId}`));
-  assert.match(archivedText, new RegExp(`Unarchive in Codex before running: codex resume ${archivedThreadId}`));
-
-  const ephemeralTask = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "skip history", threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
-  });
-  assert.equal(ephemeralTask.result.isError, false);
-  const ephemeralText = ephemeralTask.result.content[0].text;
-  assert.doesNotMatch(ephemeralText, /Codex session ID:/);
-  assert.match(ephemeralText, /Job ID: task-/);
-
-  const conflictResumeLast = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "bad", resumeLast: true, threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
-  });
-  assert.equal(conflictResumeLast.result.isError, true);
-  assert.match(
-    conflictResumeLast.result.content[0].text,
-    /Cannot use threadMode "ephemeral" with resumeLast or threadId\. Choose mark-read, unread, or archive to resume a thread\./
-  );
-
-  const conflictThreadId = await harness.request("tools/call", {
-    name: "codex_task",
-    arguments: { cwd: repo, prompt: "bad", threadId: archivedThreadId, threadMode: "ephemeral", sessionId: "mcp-mode-sess" }
-  });
-  assert.equal(conflictThreadId.result.isError, true);
-  assert.match(
-    conflictThreadId.result.content[0].text,
-    /Cannot use threadMode "ephemeral" with resumeLast or threadId\./
-  );
-
-  const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
-  assert.equal(fakeState.archivedThreads.includes(archivedThreadId), true);
-
-  const closeExit = await harness.close();
-  assert.equal(closeExit.code, 0, harness.getStderr());
+test("failed filter discovery stops collection before submission", integration, async t => {
+  const bin = makeTempDir();
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\nif [ "$1" = config ]; then exit 2; fi\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t, {PATH:bin});
+  fs.writeFileSync(path.join(cwd,"file"), "text");
+  assert.match(await call("review",{cwd},true), /filter/i);
 });
+
+test("successful Git commands with traversal warnings cannot produce clean reviews", integration, async t => {
+  const bin = makeTempDir();
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" --others "*) echo "warning: could not open directory hidden/: Permission denied" >&2 ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t, {PATH:bin});
+  fs.writeFileSync(path.join(cwd, "file"),"other change");
+  assert.match(await call("review",{cwd,scope:"auto"},true),/incomplete/i);
+});
+
+test("a local clean filter cannot expose raw unstaged text through a review", integration, async t => {
+  const {cwd,call} = client(t);
+  const file = path.join(cwd,"note.txt");
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"*.txt filter=mask\n");
+  fs.writeFileSync(file,"masked\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["config","filter.mask.clean","sed s/fixture/masked/"],cwd);
+  fs.writeFileSync(file,"fixture\nnew line\n");
+  const normal = run("git",["diff"],{cwd});
+  assert.equal(normal.status,0);
+  assert.match(normal.stdout,/new line/);
+  assert.doesNotMatch(normal.stdout,/fixture/);
+  assert.match(await call("review",{cwd},true),/sanitized/);
+  fs.writeFileSync(file,"masked\n");
+  fs.writeFileSync(path.join(cwd,"ordinary.js"),"safe");
+  assert.equal((await call("review",{cwd,background:false})).status,"completed");
+});
+
+test("disabled textconv protects working, staged and committed rename inputs", integration, async t => {
+  const {cwd,call} = client(t);
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"old.txt diff=mask\n");
+  fs.writeFileSync(path.join(cwd,"old.txt"),"fixture\nretained\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["config","diff.mask.textconv","sed s/fixture/masked/"],cwd);
+  fs.writeFileSync(path.join(cwd,"old.txt"),"changed\nretained\n");
+  const normal = run("git",["diff"],{cwd});
+  assert.match(normal.stdout,/-masked/);
+  assert.doesNotMatch(normal.stdout,/fixture/);
+  assert.match(await call("review",{cwd},true),/sanitized/);
+  runGitSetup(["mv","old.txt","new.txt"],cwd);
+  runGitSetup(["add","."],cwd);
+  assert.match(await call("review",{cwd},true),/sanitized/);
+  runGitSetup(["commit","-m","rename"],cwd);
+  assert.match(await call("review",{cwd,base:"HEAD~1"},true),/sanitized/);
+});
+
+test("refreshing index metadata alone does not invalidate a review", integration, async t => {
+  const bin = makeTempDir();
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" status "*) touch .git/index ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t,{PATH:bin});
+  fs.writeFileSync(path.join(cwd,"regular"),"staged");
+  runGitSetup(["add","."],cwd);
+  assert.equal((await call("review",{cwd,background:false})).status,"completed");
+});
+
+for (const initial of ["partially staged", "previously unstaged"]) {
+  test("partial staging between patch reads rejects a " + initial + " file", integration, async t => {
+    const bin = makeTempDir();
+    writeExecutable(path.join(bin,"git"), `#!/bin/sh
+  case " $* " in
+    *" --patch "*" --cached "*)
+      "$FIXTURE_GIT" "$@" || exit 1
+      echo intermediate > regular
+      "$FIXTURE_GIT" add regular || exit 1
+      echo working > regular
+      exit 0 ;;
+  esac
+  exec "$FIXTURE_GIT" "$@"
+  `);
+    const {cwd,call} = client(t,{PATH:bin});
+    const file = path.join(cwd,"regular");
+    fs.writeFileSync(file,"base\n");
+    runGitSetup(["add","."],cwd);
+    runGitSetup(["commit","-m","base"],cwd);
+    if (initial === "partially staged") {
+      fs.writeFileSync(file,"staged\n");
+      runGitSetup(["add","regular"],cwd);
+    }
+    fs.writeFileSync(file,"working\n");
+    assert.match(await call("review",{cwd},true),/Incomplete/);
+    assert.equal(run("git",["show",":regular"],{cwd}).stdout.trim(),"intermediate");
+  });
+}
+
+for (const scope of ["working-tree", "branch"]) {
+  test("removing a masking rule after patch collection blocks " + scope + " review", integration, async t => {
+    const bin = makeTempDir();
+    writeExecutable(path.join(bin,"git"), `#!/bin/sh
+case " $* " in
+  *" --cached "*) ;;
+  *" --patch "*)
+    "$FIXTURE_GIT" "$@" || exit 1
+    : > .git/info/attributes
+    exit 0 ;;
+esac
+exec "$FIXTURE_GIT" "$@"
+`);
+    const {cwd,call} = client(t,{PATH:bin});
+    const file = path.join(cwd,"note.txt");
+    fs.writeFileSync(file,"base\n");
+    runGitSetup(["add","."],cwd);
+    runGitSetup(["commit","-m","base"],cwd);
+    fs.writeFileSync(file,"fixture\n");
+    const branch = scope === "branch";
+    if (branch) runGitSetup(["commit","-am","change"],cwd);
+    runGitSetup(["config",branch ? "diff.mask.textconv" : "filter.mask.clean","sed s/fixture/masked/"],cwd);
+    const attributes = path.join(cwd,".git/info/attributes");
+    fs.writeFileSync(attributes,branch ? "note.txt diff=mask\n" : "note.txt filter=mask\n");
+    assert.match(await call("review",branch ? {cwd,base:"HEAD~1"} : {cwd},true),/sanitized/);
+  });
+}
+
+test("a filtered edit arriving during collection cannot enter a previously safe patch", integration, async t => {
+  const bin = makeTempDir();
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" status "*) echo fixture > late.txt ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t,{PATH:bin});
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"late.txt filter=mask\n");
+  fs.writeFileSync(path.join(cwd,"late.txt"),"masked\n");
+  fs.writeFileSync(path.join(cwd,"regular"),"base");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["config","filter.mask.clean","sed s/fixture/masked/"],cwd);
+  fs.writeFileSync(path.join(cwd,"regular"),"changed");
+  assert.match(await call("review",{cwd},true),/Incomplete|sanitized/);
+});
+
+for (const [change, action] of [
+  ["created", "echo new > late.txt"],
+  ["excluded", "echo note.txt >> .git/info/exclude"]
+]) {
+  test("a newly " + change + " untracked path invalidates the review", integration, async t => {
+    const bin = makeTempDir();
+    writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" status "*) '+action+' ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+    const {cwd,call} = client(t,{PATH:bin});
+    fs.writeFileSync(path.join(cwd,"regular"),"base");
+    runGitSetup(["add","."],cwd);
+    runGitSetup(["commit","-m","base"],cwd);
+    fs.writeFileSync(path.join(cwd,"regular"),"changed");
+    fs.writeFileSync(path.join(cwd,"note.txt"),"fixture");
+    assert.match(await call("review",{cwd},true),/Incomplete/);
+  });
+}
+
+test("job lookup survives a directory replaced with a file but rejects another workspace", integration, async t => {
+  const {cwd,call} = client(t);
+  const child = path.join(cwd,"child");
+  fs.mkdirSync(child);
+  const {jobId} = await call("task",{cwd:child,prompt:"STALL"});
+  fs.renameSync(child, child + "-saved");
+  fs.symlinkSync(cwd,child);
+  assert.match(await call("status",{cwd:child,jobId},true),/Unknown job/);
+  fs.unlinkSync(child);
+  fs.writeFileSync(child,"replacement");
+  assert.equal((await call("cancel",{cwd:child,jobId})).status,"cancelled");
+});
+
+test("replacing the root during status cannot switch repositories with identical paths", integration, async t => {
+  const bin = makeTempDir();
+  const other = makeTempDir();
+  initGitRepo(other);
+  fs.writeFileSync(path.join(other,"note.txt"),"second");
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" status "*) here=$(pwd -P); mv "$here" "$here-old" && ln -s "$OTHER" "$here" ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t,{PATH:bin,OTHER:other});
+  fs.writeFileSync(path.join(cwd,"note.txt"),"first");
+  assert.match(await call("review",{cwd},true),/directory changed/);
+});
+
+for (const phase of ["before", "after"]) {
+test("loss of a nested Git directory " + phase + " discovery cannot redirect review", integration, async t => {
+  const bin = makeTempDir();
+  const flag = path.join(bin, "seen");
+  if (phase === "before") fs.writeFileSync(flag, "");
+  writeExecutable(path.join(bin,"git"), '#!/bin/sh\ncase " $* " in *" --show-toplevel "*) if [ -f "$FLAG" ] && [ ! -d "$FLAG-saved" ] && [ -d .git ]; then mv .git "$FLAG-saved"; fi; touch "$FLAG" ;; esac\nexec "$FIXTURE_GIT" "$@"\n');
+  const {cwd,call} = client(t,{PATH:bin, FLAG:flag});
+  const inner = path.join(cwd,"inner");
+  fs.mkdirSync(inner);
+  initGitRepo(inner);
+  fs.writeFileSync(path.join(cwd,".git","info","exclude"),"inner/\n");
+  fs.writeFileSync(path.join(cwd,"outer"),"unrelated change");
+  fs.writeFileSync(path.join(inner,"file"),"inner change");
+  assert.match(await call("review",{cwd:inner},true), /Git|git|ENOENT/);
+});
+}
