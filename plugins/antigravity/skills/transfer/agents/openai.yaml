@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Transfer"
+  short_description: "Hand off selected context to a new conversation"
+  default_prompt: "Use $antigravity:transfer to hand off a sanitized summary of our work."

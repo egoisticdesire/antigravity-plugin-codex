@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Setup"
+  short_description: "Check startup or manage the stop review gate"
+  default_prompt: "Use $antigravity:setup to check CLI readiness without sending code."

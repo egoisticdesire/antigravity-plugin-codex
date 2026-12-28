@@ -1,7 +1,9 @@
 {
   "name": "antigravity",
   "version": "1.0.0",
-  "description": "Request independent read-only code reviews from Antigravity CLI.",
+  "description": "Review Git changes, consult Antigravity and manage background jobs from Codex.",
+  "homepage": "https://github.com/egoisticdesire/antigravity-plugin-codex",
+  "repository": "https://github.com/egoisticdesire/antigravity-plugin-codex",
   "license": "Apache-2.0",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
@@ -10,6 +12,11 @@
     "shortDescription": "Review Git changes with Antigravity",
     "logo": "./assets/antigravity.svg",
     "composerIcon": "./assets/antigravity.svg",
-    "category": "Developer Tools"
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "Use $antigravity:setup to check the local CLI.",
+      "Use $antigravity:review --scope working-tree to review my working tree.",
+      "Use $antigravity:adversarial-review to challenge this branch against main."
+    ]
   }
 }

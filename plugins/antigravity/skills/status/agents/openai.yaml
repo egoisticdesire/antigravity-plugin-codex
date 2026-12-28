@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Status"
+  short_description: "Show active and recently completed jobs"
+  default_prompt: "Use $antigravity:status to list jobs in this workspace."

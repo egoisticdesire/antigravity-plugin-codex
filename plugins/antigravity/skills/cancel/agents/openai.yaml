@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Cancel"
+  short_description: "Stop one active Antigravity job"
+  default_prompt: "Use $antigravity:cancel to cancel the only active job in this workspace."

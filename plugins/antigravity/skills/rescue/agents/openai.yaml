@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Rescue"
+  short_description: "Consult Antigravity or continue an investigation"
+  default_prompt: "Use $antigravity:rescue to investigate the following problem."

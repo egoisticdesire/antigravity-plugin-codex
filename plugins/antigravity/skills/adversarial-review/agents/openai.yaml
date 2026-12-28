@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Adversarial Review"
+  short_description: "Challenge assumptions and failure paths"
+  default_prompt: "Use $antigravity:adversarial-review to challenge this change and its failure paths."

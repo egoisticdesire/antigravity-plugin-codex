@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Review"
+  short_description: "Review Git changes with Antigravity"
+  default_prompt: "Use $antigravity:review --scope working-tree to review my working tree without editing files."

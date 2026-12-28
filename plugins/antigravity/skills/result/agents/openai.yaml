@@ -1,0 +1,4 @@
+interface:
+  display_name: "Antigravity Result"
+  short_description: "Retrieve findings and the conversation ID"
+  default_prompt: "Use $antigravity:result to retrieve the latest finished job."

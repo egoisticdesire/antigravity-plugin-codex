@@ -21,7 +21,22 @@ const server = read(root + "/" + plugin.mcpServers).mcpServers[plugin.name];
 assert.equal(server.command, "node");
 assert.equal(server.cwd, "./");
 readFileSync(root + "/" + server.args[0]);
-readFileSync(root + "/" + plugin.skills + "/antigravity-audit/SKILL.md");
+const commands = ["setup", "review", "adversarial-review", "rescue", "status", "result", "cancel", "transfer"];
+for (const name of commands) {
+  const dir = root + "/" + plugin.skills + "/" + name;
+  const instructions = readFileSync(dir + "/SKILL.md", "utf8");
+  assert.equal(instructions.match(/^name: (.+)$/m)?.[1], name);
+  const id = "$" + plugin.name + ":" + name;
+  assert.ok(readFileSync(dir + "/agents/openai.yaml", "utf8").includes(id));
+}
+const hooks = read(root + "/hooks/hooks.json").hooks;
+for (const event of ["UserPromptSubmit", "Stop", "Interrupt"]) {
+  const handler = hooks[event][0].hooks[0];
+  assert.equal(handler.type, "command");
+  const script = handler.command.match(/\$PLUGIN_ROOT\/(scripts\/[a-z-]+\.mjs)/)?.[1];
+  assert.ok(script);
+  readFileSync(root + "/" + script);
+}
 for (const file of ["LICENSE", "NOTICE"]) {
   assert.equal(readFileSync(root + "/" + file, "utf8"), readFileSync(file, "utf8"));
 }
