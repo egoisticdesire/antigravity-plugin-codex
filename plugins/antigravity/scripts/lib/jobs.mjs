@@ -184,7 +184,7 @@ export async function runTool(name, args, signal, expected = undefined, worker =
     digest: digest(input), done: null, result: null, error: undefined
   };
   recordJob(job);
-  job.done = runAgy({ executable, prompt, profile, conversationId, signal: controller.signal,
+  job.done = runAgy({ executable, prompt, profile, conversationId, structured:purpose === "adversarial", signal:controller.signal,
     onReady: () => { job.phase = "awaiting-response"; } }).then(result => {
     job.result = result;
     if (purpose === "adversarial") job.result.review = parseVerdict(result.response);

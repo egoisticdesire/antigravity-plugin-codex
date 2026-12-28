@@ -1,5 +1,4 @@
-// The CLI has no native output schema. Enforce the source review contract
-// locally before exposing a successful adversarial result.
+// Validate the CLI result locally as well, including line ranges and verdict consistency.
 const severities = ["critical", "high", "medium", "low"];
 const text = value => typeof value === "string" && value.trim().length > 0;
 

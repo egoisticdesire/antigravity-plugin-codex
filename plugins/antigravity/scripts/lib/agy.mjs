@@ -5,7 +5,9 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { terminateProcessTree } from "./process.mjs";
 import { cliPath } from "./profiles.mjs";
+import { fileURLToPath } from "node:url";
 
+const reviewSchema = fileURLToPath(new URL("../../schemas/review-output.schema.json", import.meta.url));
 const timeoutMs = 15 * 60_000;
 const maxStreamBytes = 16 * 1024 * 1024;
 const settings = {
@@ -15,7 +17,7 @@ const settings = {
 };
 
 /** Start an isolated CLI process with per-session tool restrictions. */
-export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, signal, onReady = () => {} }) {
+export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, structured = false, signal, onReady = () => {} }) {
   signal.throwIfAborted();
   if (process.env.ANTIGRAVITY_AUDIT_ACTIVE) throw new Error("Nested delegation is disabled.");
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-audit-"));
@@ -28,20 +30,21 @@ export async function runAgy({ executable = cliPath(), prompt, profile, conversa
     if (profile.model) args.push("--model", profile.model);
     if (profile.effort) args.push("--effort", profile.effort);
 
+    if (structured) args.push("--json-schema", reviewSchema);
     if (conversationId) args.push("--conversation", conversationId);
     const child = spawn(executable, args, {
       cwd, detached: process.platform !== "win32", windowsHide: true,
       env: { ...process.env, PWD: cwd, ANTIGRAVITY_AUDIT_ACTIVE: "1" },
       stdio: ["pipe", "pipe", "ignore"]
     });
-    return await exchange(child, { cwd, prompt, profile, conversationId, signal, onReady });
+    return await exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady });
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
 
 /** Validate init before sending the prompt. An empty input checks startup only. */
-function exchange(child, { cwd, prompt, profile, conversationId, signal, onReady }) {
+function exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady }) {
   return new Promise((resolve, reject) => {
     let id;
     let result;
@@ -101,11 +104,15 @@ function exchange(child, { cwd, prompt, profile, conversationId, signal, onReady
         }
         if (event.event === "result") {
           const reply = event.result;
+          // agy may concatenate multiple turns in response. Only the final structured
+          // value is covered by --json-schema. Never parse a substring of free text.
+          const native = structured && reply?.structured_output != null;
+          const response = native ? JSON.stringify(reply.structured_output) : reply?.response;
           if (!prompt || result || reply?.conversation_id !== id || reply.status !== "SUCCESS" ||
-              typeof reply.response !== "string" || !reply.response.trim()) {
+              typeof response !== "string" || !response.trim()) {
             throw new Error("Invalid or unsuccessful Antigravity result.");
           }
-          result = { conversationId: id, response: reply.response };
+          result = { conversationId: id, response };
         }
       } catch (error) {
         fail(error instanceof SyntaxError ? new Error("Invalid Antigravity JSON.") : error);

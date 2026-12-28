@@ -920,3 +920,17 @@ test("model discovery accepts a new exact ID, validates efforts and preserves de
   assert.match(await call("task",{...args,model:"--project"},true),/exact/);
   assert.equal((await call("task",{...args,model:"future-auto",effort:undefined,resume:true})).effort,null);
 });
+
+test("adversarial review validates final structured output even with concatenated CLI turns", integration, async t => {
+  const valid = {verdict:"approve",summary:"OK",findings:[],next_steps:[]};
+  const json = JSON.stringify(valid);
+  const {call,cwd} = client(t,{FIXTURE_REPLY:json+"\n"+json+"\n",NATIVE_RESULT:json});
+  const result = await call("task",{cwd,purpose:"adversarial",prompt:"check",background:false});
+  assert.deepEqual(result.review,valid);
+  assert.deepEqual(JSON.parse(result.response),valid);
+  const absent = client(t,{FIXTURE_REPLY:json,NATIVE_RESULT:"null"});
+  assert.deepEqual((await absent.call("task",{cwd:absent.cwd,purpose:"adversarial",prompt:"check",background:false})).review,valid);
+  const bad = client(t,{FIXTURE_REPLY:json,NATIVE_RESULT:JSON.stringify({...valid,verdict:"needs-attention"})});
+  const failed = await bad.call("task",{cwd:bad.cwd,purpose:"adversarial",prompt:"check",background:false},true);
+  assert.match(failed,/Invalid adversarial/);
+});

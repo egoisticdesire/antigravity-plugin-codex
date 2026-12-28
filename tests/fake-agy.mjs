@@ -30,6 +30,10 @@ emit({event:"init",conversation_id:id,init:{
 }});
 for await (const line of createInterface({input:process.stdin})) {
   const input = JSON.parse(line).message.content;
+  if (input.includes("Adversarial review. Challenge assumptions")) {
+    const schema = JSON.parse(fs.readFileSync(flag("--json-schema"), "utf8"));
+    assert.deepEqual(schema.required, ["verdict","summary","findings","next_steps"]);
+  } else assert.equal(flag("--json-schema"),null);
   if (process.env.VERDICT_FILE) process.env.GATE_VERDICT = fs.readFileSync(process.env.VERDICT_FILE, "utf8");
   if (process.env.GATE_VERDICT) {
     assert.match(input, /Independent read-only stop review/);
@@ -47,6 +51,7 @@ for await (const line of createInterface({input:process.stdin})) {
   const response = process.env.GATE_VERDICT || process.env.FIXTURE_REPLY ||
     (input.includes("Adversarial review. Challenge assumptions") ?
       JSON.stringify({verdict:"approve", summary:input, findings:[], next_steps:[]}) : input);
-  emit({event:"result",result:{status:"SUCCESS",response,conversation_id:id}});
+  const native = process.env.NATIVE_RESULT ? {structured_output:JSON.parse(process.env.NATIVE_RESULT)} : {};
+  emit({event:"result",result:{status:"SUCCESS",response,conversation_id:id,...native}});
   if (input.includes("EXIT_ERROR")) process.exitCode = 1;
 }
