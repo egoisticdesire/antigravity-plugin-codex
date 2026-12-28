@@ -789,6 +789,9 @@ test("trusted hooks review only an approved, unchanged snapshot in the matching 
   assert.match(hook("invalid", "ALLOW: ok\nBLOCK: defect").reason, /Invalid/);
   await approve("mixed");
   assert.match(hook("mixed", "ALLOW: ok BLOCK: bad").reason, /Invalid/);
+  await approve("quota");
+  assert.match(hook("quota","QUOTA").reason,/Antigravity quota exhausted\. Resets in 16m51s\./);
+  assert.deepEqual(hook("quota","QUOTA"),{});
   await approve("unicode");
   assert.match(hook("unicode", "ALLOW: ok\u2028BLOCK: bad").reason, /Invalid/);
   assert.deepEqual(hook("removed", "ALLOW: ok", {cwd:path.join(cwd,"missing")}), {});
@@ -804,7 +807,7 @@ test("trusted hooks review only an approved, unchanged snapshot in the matching 
   assert.deepEqual(hook("setup-only", "ALLOW: ok"), {});
   token("missing-decision");
   assert.match(hook("missing-decision", "ALLOW: ok").reason, /No approved/);
-  assert.equal(fs.readFileSync(receipt, "utf8"), "received\n".repeat(5));
+  assert.equal(fs.readFileSync(receipt, "utf8"), "received\n".repeat(6));
 });
 
 test("job status includes lifecycle, a safe summary and commands for that job", integration, async t => {
@@ -1066,6 +1069,36 @@ test("model discovery accepts a new exact ID, validates efforts and preserves de
   assert.match(await call("task",{...args,model:"unknown-max"},true),/Unknown/);
   assert.match(await call("task",{...args,model:"--project"},true),/exact/);
   assert.equal((await call("task",{...args,model:"future-auto",effort:undefined,resume:true})).effort,null);
+});
+
+test("quota failures keep the reported reset interval but omit private CLI diagnostics", integration, async t => {
+  const error = "transport error (ResourceExhausted, HTTP 429): Individual quota reached. " +
+    "Please upgrade your subscription to increase your limits. Resets in 1h2m41s.: RESOURCE_EXHAUSTED private";
+  const expected = "Antigravity quota exhausted. Resets in 1h2m41s.";
+  const {call,cwd} = client(t,{FIXTURE_FAILURE:JSON.stringify({error})});
+  const args = {cwd,prompt:"check",background:false};
+  const failure = JSON.parse(await call("task",args,true));
+  assert.equal(failure.status,"failed");
+  assert.equal(failure.error,expected);
+  assert.equal(failure.conversationId,undefined);
+  assert.equal(JSON.parse(await call("result",{cwd,jobId:failure.jobId},true)).error,expected);
+  assert.equal((await call("status",{cwd})).jobs[0].error,expected);
+  const startup = client(t,{INIT_FAILURE:"Individual quota reached. Resets in bad-data."});
+  assert.equal(await startup.call("setup",{},true),"Antigravity quota exhausted.");
+});
+
+test("only a matching failed CLI result can report a quota or rate limit", integration, async t => {
+  const quota = "Individual quota reached. Resets in 45s.";
+  const ordinary = client(t,{FIXTURE_REPLY:quota});
+  assert.equal((await ordinary.call("task",{cwd:ordinary.cwd,prompt:"check",background:false})).response,quota);
+  for (const [reply,expected] of [
+    [{error:"transport error (HTTP 429): private"},"Antigravity rate limit reached (HTTP 429)."],
+    [{error:quota,conversation_id:"other"},"Invalid or unsuccessful Antigravity result."],
+    [{error:"private failure"},"Invalid or unsuccessful Antigravity result."]
+  ]) {
+    const {call,cwd} = client(t,{FIXTURE_FAILURE:JSON.stringify(reply)});
+    assert.equal(JSON.parse(await call("task",{cwd,prompt:"check",background:false},true)).error,expected);
+  }
 });
 
 test("anonymous jobs do not create durable history", integration, async t => {

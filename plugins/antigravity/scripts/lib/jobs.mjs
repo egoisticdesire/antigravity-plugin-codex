@@ -11,7 +11,7 @@ import { activeJobs, activeTask, candidateInfo, inspect, resumeCandidate, record
 import { companionTitle, projectFor } from "./conversations.mjs";
 import { cliPath, selectProfile } from "./profiles.mjs";
 import { fullResult, historyScope } from "./journal.mjs";
-import { runAgy } from "./agy.mjs";
+import { AntigravityLimitError, runAgy } from "./agy.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const pending = new Set();
@@ -309,6 +309,7 @@ export async function runStop(root, sessionId, turnId, signal) {
   }).catch(error => {
     job.error = error.message;
     finish(job, controller.signal.aborted ? "cancelled" : "failed");
+    if (error instanceof AntigravityLimitError) return block(error.message + resultHint());
     const message = error.message.startsWith("Invalid Antigravity verdict.") ? "Invalid Antigravity verdict." : "Antigravity stop review incomplete.";
     return block(message + resultHint());
   }).finally(() => signal.removeEventListener("abort", abort));

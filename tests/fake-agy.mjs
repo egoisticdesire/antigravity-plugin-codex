@@ -63,6 +63,10 @@ if (process.env.EXPECT_SELECTION) {
   assert.deepEqual([model, effort], JSON.parse(process.env.EXPECT_SELECTION));
 }
 if (model && effort) assert.equal(effort, model.split("-").at(-1));
+if (process.env.INIT_FAILURE) {
+  emit({event:"result",result:{status:"ERROR",error:process.env.INIT_FAILURE}});
+  process.exit(1);
+}
 emit({event:"init",conversation_id:id,init:{
   model: process.env.WRONG_MODEL || model, cwd: process.cwd(), permission_mode:"request-review"
 }});
@@ -79,6 +83,13 @@ for await (const line of createInterface({input:process.stdin})) {
     assert.match(input, /approved change/);
   }
   if (process.env.RECEIPT) fs.appendFileSync(process.env.RECEIPT, "received\n");
+  const failure = process.env.GATE_VERDICT === "QUOTA" ? {error:"Individual quota reached. Resets in 16m51s."} :
+    process.env.FIXTURE_FAILURE && JSON.parse(process.env.FIXTURE_FAILURE);
+  if (failure) {
+    emit({event:"result",result:{status:"ERROR",conversation_id:id,response:"",...failure}});
+    process.exitCode = 1;
+    break;
+  }
   if (input.includes("KEEP_PIPE")) {
     spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {stdio:["ignore", "inherit", "ignore"]}).unref();
     process.exit(0);

@@ -9,13 +9,29 @@ import { cliPath } from "./profiles.mjs";
 import { fileURLToPath } from "node:url";
 
 const reviewSchema = fileURLToPath(new URL("../../schemas/review-output.schema.json", import.meta.url));
-const timeoutMs = 15 * 60_000;
+const timeoutMinutes = 15;
+const timeoutMs = timeoutMinutes * 60_000;
 const maxStreamBytes = 16 * 1024 * 1024;
 const settings = {
   permissions: {
     deny: ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
   }
 };
+
+/** Only expose known diagnostics, never the CLI's free-form error text. */
+export class AntigravityLimitError extends Error {}
+
+function checkLimit(reply, expectedId) {
+  if (!reply || reply.status === "SUCCESS" ||
+      (expectedId && reply.conversation_id && reply.conversation_id !== expectedId)) return;
+  const message = typeof reply.error === "string" ? reply.error : reply.error?.message;
+  if (typeof message !== "string") return;
+  const quota = /\bquota (?:reached|exhausted|exceeded)\b/i.test(message);
+  if (!quota && !/\bHTTP 429\b/i.test(message)) return;
+  const reset = /\bresets in ((?:\d{1,6}[dhms]){1,4})(?=[.\s:]|$)/i.exec(message);
+  const reason = quota ? "Antigravity quota exhausted." : "Antigravity rate limit reached (HTTP 429).";
+  throw new AntigravityLimitError(reason + (reset ? " Resets in " + reset[1] + "." : ""));
+}
 
 /** Start an isolated CLI process with per-session tool restrictions. */
 export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, thread = undefined, structured = false, signal, onReady = () => {} }) {
@@ -81,7 +97,7 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
     }
     const abort = () => fail(new Error("Audit cancelled."));
     signal.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => fail(new Error("Antigravity timed out.")), timeoutMs);
+    const timer = setTimeout(() => fail(new Error("Antigravity exceeded the " + timeoutMinutes + "-minute plugin timeout.")), timeoutMs);
     child.once("error", fail);
     child.stdin.on("error", fail);
     child.stdout.on("error", fail);
@@ -95,6 +111,7 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
       if (failure || !line.trim()) return;
       try {
         const event = JSON.parse(line);
+        if (event.event === "result" && !result) checkLimit(event.result,id ?? conversationId);
         if (!id) {
           if (!profile.model && profile.effort && event.result?.error?.includes?.("--effort is not supported")) {
             throw new Error("The current Antigravity model does not support --effort. Omit effort or specify a compatible model ID.");
