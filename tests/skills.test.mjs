@@ -15,6 +15,16 @@ function submit(prompt, extra = {}) {
   return JSON.parse(response.stdout);
 }
 
+test("the plugin exposes exactly the eight documented chat skills", () => {
+  const dirs = fs.readdirSync(path.join(plugin, "skills"), { withFileTypes: true });
+  assert.deepEqual(dirs.filter(entry => entry.isDirectory()).map(entry => entry.name).sort(), [...commands].sort());
+  for (const guide of ["README.md", path.join(plugin, "README.md")]) {
+    const text = fs.readFileSync(guide, "utf8");
+    assert.doesNotMatch(text, /\bantigravity_\w+/);
+    for (const name of commands) assert.ok(text.includes("$antigravity:" + name));
+  }
+});
+
 test("every alias selects one shipped skill without promoting arguments to developer context", () => {
   for (const name of commands) {
     const id = "antigravity:" + name;

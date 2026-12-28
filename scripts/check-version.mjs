@@ -28,6 +28,9 @@ for (const name of commands) {
   assert.equal(instructions.match(/^name: (.+)$/m)?.[1], name);
   const id = "$" + plugin.name + ":" + name;
   assert.ok(readFileSync(dir + "/agents/openai.yaml", "utf8").includes(id));
+  for (const guide of ["README.md", root + "/README.md"]) {
+    assert.ok(readFileSync(guide, "utf8").includes(id), guide + " is missing " + id);
+  }
 }
 const hooks = read(root + "/hooks/hooks.json").hooks;
 for (const event of ["UserPromptSubmit", "Stop", "Interrupt"]) {

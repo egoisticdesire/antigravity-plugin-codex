@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Replaced the single audit skill with eight namespaced chat skills.
+- Added optional slash routing and a stop review bound to one approved snapshot.
+- Added an installation offer, review size estimates, job phases, summaries and follow-up commands.
+- Added task consultation, proposed patches, context handoff and a resume candidate lookup.
+- Added scoped job lists, bounded waits, latest-result lookup and cancellation of a sole active job.
+- Added reconnect support for named sessions on macOS and Linux.
+
 ## 1.0.0
 
 - Renamed the marketplace to `antigravity-plugin-codex` and added the plugin icon.

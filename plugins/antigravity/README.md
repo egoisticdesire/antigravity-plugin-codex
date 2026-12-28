@@ -1,6 +1,6 @@
 # Antigravity for Codex
 
-Use the [audit skill](./skills/antigravity-audit/SKILL.md) to request a review
+Use `$antigravity:review` to request a review
 through your signed-in Antigravity CLI. Codex collects the material and checks
 the returned findings. The plugin leaves model and effort selection to `agy`
 unless the caller supplies overrides.
@@ -27,25 +27,50 @@ root instead of registering the URL, then run `codex plugin add antigravity@anti
 For updates from Git, run `codex plugin marketplace upgrade antigravity-plugin-codex`
 before repeating the plugin add command. Open a new session after installation.
 
+## Chat commands
+
+Choose an Antigravity skill in the Codex skill picker or mention it directly.
+
+| Skill | Example |
+| --- | --- |
+| [Setup](./skills/setup/SKILL.md) | `$antigravity:setup` |
+| [Review](./skills/review/SKILL.md) | `$antigravity:review --scope working-tree --wait` |
+| [Adversarial review](./skills/adversarial-review/SKILL.md) | `$antigravity:adversarial-review --base main --background Check retry safety` |
+| [Rescue](./skills/rescue/SKILL.md) | `$antigravity:rescue --thread-id CONVERSATION_ID Explain the first finding` |
+| [Transfer](./skills/transfer/SKILL.md) | `$antigravity:transfer --wait` |
+| [Status](./skills/status/SKILL.md) | `$antigravity:status --all` |
+| [Result](./skills/result/SKILL.md) | `$antigravity:result JOB_ID` |
+| [Cancel](./skills/cancel/SKILL.md) | `$antigravity:cancel JOB_ID` |
+
+The optional UserPromptSubmit hook routes a leading `/antigravity:setup` or
+another command above if the host delivers it as text. It cannot register
+native slash menu items. Review hook trust in Settings > Hooks or `/hooks`.
+
+Trust both UserPromptSubmit and Stop for automatic review. Use `$antigravity:setup --enable-review-gate`
+to allow a paid review of changes checked by Codex for scope and secrets.
+Stop reviews only a matching, approved snapshot and requests a follow-up on material findings or failure.
+Use `--gate-status` to check the setting and `--disable-review-gate` to turn it
+off. Trusting the hook and enabling the gate are separate steps.
+
+Rescue can request a patch with `--write`. Antigravity stays read-only and
+Codex handles authorized edits. Transfer sends an approved summary to a new
+conversation. Use `--thread-id ID` with Rescue for a specific follow-up.
+An external `agy --conversation ID` session has its own permissions.
+
 ## First review
 
-Ask Codex to run `antigravity_setup`. Check the changes for secrets before
+Enter `$antigravity:setup` in a new chat. If needed, approve or skip the offered CLI installation. Check the changes for secrets before
 requesting a review. The reviewer receives the submitted material through
 Antigravity. A working-tree review includes untracked text across the repository.
 
-| Tool | Purpose |
-| --- | --- |
-| `antigravity_setup` | Check startup without submitting a prompt. |
-| `antigravity_review` | Review local changes or committed changes against a base ref. |
-| `antigravity_adversarial_review` | Look for failure paths in a Git snapshot. |
-| `antigravity_task` | Send a selected excerpt or continue with a returned `conversationId`. |
-| `antigravity_status` | Read job state immediately. |
-| `antigravity_result` | Wait up to 20 seconds and retrieve findings on completion. |
-| `antigravity_cancel` | Stop the specified job. |
+For direct integrations, see the [MCP tool reference](./MCP.md).
 
-Pass the original absolute `cwd` and `jobId` for job operations. New jobs run
-in the background by default. Keep the connection open until the result arrives.
-Use fresh conversations for independent reviews.
+Keep the original absolute `cwd` and the same optional `sessionId`. Use
+`--session-id ID` for a named session. Without a job ID, result selects the
+latest finished job and cancel requires exactly one active job. Keep the MCP
+connection open for anonymous or Windows jobs. Named sessions on macOS and
+Linux can reconnect until the worker exits after inactivity. Job history is
+in memory. Use fresh conversations for independent reviews.
 
 ## Uninstall
 
