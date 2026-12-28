@@ -47,17 +47,26 @@ export function quoteWindowsCmdArg(value) {
   return crtQuoted.replace(/[()%!^"<>&|]/g, "^$&");
 }
 
-/** Checks whether a local OS process ID currently exists. */
-export function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 1) {
+/** A defunct Linux process still accepts signal zero until its parent reaps it. */
+export function isProcessAlive(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid < 1) {
     return false;
   }
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return error?.code === "EPERM";
   }
+  if ((options.platform ?? process.platform) === "linux") {
+    try {
+      const read = options.readFileSync ?? fs.readFileSync;
+      const stat = read("/proc/" + pid + "/stat", "utf8");
+      // The executable name in parentheses may itself contain parentheses.
+      const end = stat.lastIndexOf(")");
+      if (end >= 0 && stat.slice(end + 1).trimStart().startsWith("Z ")) return false;
+    } catch { /* Keep the claim when procfs is unavailable. */ }
+  }
+  return true;
 }
 
 /** Looks up an environment variable case-insensitively on plain or native env objects. */

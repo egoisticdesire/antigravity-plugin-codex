@@ -16,8 +16,8 @@ export function directoryIdentity(directory) {
 }
 
 /** Refuse to follow a replacement directory or redirected ancestor. */
-export function verifyDirectory(expected) {
-  const actual = directoryIdentity(expected.root);
+export function verifyDirectory(expected, directory = expected.root) {
+  const actual = directoryIdentity(directory);
   if (actual.root !== expected.root || actual.key !== expected.key) {
     throw new Error("Workspace directory changed during collection.");
   }
@@ -35,7 +35,7 @@ export function checkoutBoundary(directory) {
       return { root:current, key:`${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${revision}` };
     }
     const parent = path.dirname(current);
-    if (parent === current) throw new Error("This command must run inside a Git repository.");
+    if (parent === current) throw Object.assign(new Error("This command must run inside a Git repository."), {code:"NO_CHECKOUT"});
     current = parent;
   }
 }
@@ -45,4 +45,32 @@ export function verifyBoundary(directory, boundary, repository) {
   if (boundary.root !== repository.root || current.root !== boundary.root || current.key !== boundary.key) {
     throw new Error("Git checkout boundary changed during collection.");
   }
+}
+
+const maxGitPointerBytes = 1024 * 1024;
+
+// A linked worktree or separate Git directory can be replaced without
+// changing the pointer in the worktree.
+function gitDirectory(root) {
+  const marker = path.join(root,".git");
+  const stat = fs.statSync(marker);
+  if (stat.isDirectory()) return directoryIdentity(marker);
+  if (!stat.isFile() || stat.size > maxGitPointerBytes) throw new Error("Invalid Git directory marker.");
+  const pointer = /^gitdir: ([^\r\n]+)[\r\n]*$/.exec(fs.readFileSync(marker,"utf8"));
+  if (!pointer) throw new Error("Invalid Git directory pointer.");
+  const target = pointer[1];
+  return directoryIdentity(path.isAbsolute(target) ? target : root + path.sep + target);
+}
+
+/** Identify the checkout independently of the CLI environment used by a hook. */
+export function checkoutIdentity(workspace) {
+  let boundary;
+  try { boundary = checkoutBoundary(workspace.root); }
+  catch (error) {
+    if (error.code !== "NO_CHECKOUT") throw error;
+    return {checkout:null, keys:[workspace.root,workspace.key]};
+  }
+  const repo = directoryIdentity(boundary.root);
+  const git = gitDirectory(repo.root);
+  return {checkout:repo.root, keys:[repo.root,repo.key,boundary.key,git.root,git.key]};
 }

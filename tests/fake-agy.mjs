@@ -83,6 +83,13 @@ for await (const line of createInterface({input:process.stdin})) {
     spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {stdio:["ignore", "inherit", "ignore"]}).unref();
     process.exit(0);
   }
+  if (input.includes("STALL") && process.env.RECEIPT && process.env.RELEASE_ON_FILE) {
+    const deadline = Date.now() + 6000;
+    while (!fs.existsSync(process.env.RECEIPT + ".release") && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+    process.exit(0);
+  }
   if (input.includes("STALL")) await new Promise(resolve => setTimeout(resolve, 60_000));
   if (input.includes("TOOL_CALL")) emit({event:"step_update",step_update:{step_type:"tool"}});
   if (input.includes("BAD_JSON")) console.log("{");

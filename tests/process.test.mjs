@@ -8,6 +8,7 @@ import {
   binaryAvailable,
   buildSpawnSpec,
   getProcessIdentity,
+  isProcessAlive,
   resolveTrustedCommand,
   resolveWindowsSystemCommand,
   runCommand,
@@ -296,4 +297,11 @@ test("an explicit Windows agy.exe lookup skips earlier batch wrappers", () => {
   const env = {PATH:[wrappers,native].join(";"), PATHEXT:".EXE;.CMD"};
   assert.equal(resolveTrustedCommand("agy",env,wrappers,"win32").toLowerCase(),shim.toLowerCase());
   assert.equal(resolveTrustedCommand("agy.exe",env,wrappers,"win32"),executable);
+});
+
+test("Linux claims ignore a confirmed zombie and retain a live or unreadable owner", () => {
+  const alive = readFileSync => isProcessAlive(process.pid, {platform:"linux", readFileSync});
+  assert.equal(alive(() => process.pid + " (agy helper) Z 1 2 3"),false);
+  assert.equal(alive(() => process.pid + " (agy) Z helper) S 1 2 3"),true);
+  assert.equal(alive(() => { throw new Error("procfs unavailable"); }),true);
 });

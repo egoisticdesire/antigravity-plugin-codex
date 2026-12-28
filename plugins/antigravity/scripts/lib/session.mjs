@@ -1,3 +1,4 @@
+import { historyScope, survivingLocation } from "./journal.mjs";
 import { sessionDirectory } from "./notice.mjs";
 import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -9,8 +10,8 @@ import { profileHome } from "./gate.mjs";
 import { checkoutBoundary, directoryIdentity } from "./fs.mjs";
 import { runTool } from "./jobs.mjs";
 
-// Private Unix IPC keeps session jobs available across stdio restarts without
-// putting prompts, credentials or replies in a workspace or a history file.
+// Private Unix IPC keeps active jobs reachable across stdio restarts.
+// The journal separately stores the results of named jobs in the Codex profile.
 const startupMs = 5000;
 const retryMs = 50;
 const maxAttempts = 8;
@@ -107,9 +108,10 @@ async function request(name, args, signal) {
   let expected;
   try {
     expected = directoryIdentity(args.cwd);
+    expected.scope = historyScope(expected);
   } catch (error) {
     if (!args.jobId || !["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
-    expected = { missing: true };
+    expected = { missing:true, parentScope:survivingLocation(args.cwd).scope };
   }
   if (name === "antigravity_review" || name === "antigravity_adversarial_review") {
     return exchange({ name, args, expected: { ...expected, boundary: checkoutBoundary(expected.root) } }, signal);

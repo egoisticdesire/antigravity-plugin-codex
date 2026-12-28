@@ -2,6 +2,7 @@ import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import { digest, profileHome } from "./gate.mjs";
+import { checkoutIdentity } from "./fs.mjs";
 
 export function sessionDirectory(create = true) {
   const uid = process.getuid();
@@ -24,8 +25,8 @@ export function sessionDirectory(create = true) {
 const prefixLength = 28;
 const probeTimeoutMs = 500;
 
-function prefix(root, sessionId) {
-  const key = digest(JSON.stringify([profileHome(), root.root, root.key, sessionId]));
+function prefix(root, sessionId, keys = checkoutIdentity(root).keys) {
+  const key = digest(JSON.stringify([profileHome(), root.root, root.key, sessionId, keys]));
   return "active-" + key.slice(0, prefixLength) + ".";
 }
 
@@ -34,7 +35,7 @@ function prefix(root, sessionId) {
 export async function advertise(job) {
   const server = net.createServer(socket => socket.destroy());
   try {
-    const file = path.join(sessionDirectory(), prefix(job.workspace, job.sessionId) + job.jobId);
+    const file = path.join(sessionDirectory(), prefix(job.workspace, job.sessionId, job.origin.keys) + job.jobId);
     await new Promise((resolve, reject) => {
       server.on("error", reject);
       server.listen(file, () => resolve(undefined));
@@ -65,6 +66,7 @@ export async function runningNotice(root, sessionId) {
       if (!file.startsWith(start)) continue;
       const id = file.slice(start.length);
       if (!/^[a-f0-9-]{36}$/.test(id) || !await reachable(path.join(dir, file))) continue;
+      if (prefix(root, sessionId) !== start) return {};
       return { systemMessage: "Antigravity job " + id + " is running. Check $antigravity:status or use $antigravity:cancel " + id + "." };
     }
   } catch { /* No discoverable worker. */ }

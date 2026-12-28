@@ -3,7 +3,7 @@ import { efforts } from "./profiles.mjs";
 
 export const defaultWaitMs = 20_000;
 export const maxWaitMs = 120_000;
-const cwd = { type: "string", description: "Absolute workspace directory. Use the same directory on follow-ups." };
+const cwd = { type: "string", description: "Absolute workspace directory. Jobs share a Git checkout. Gate approvals require the original directory." };
 const text = { type: "string", minLength: 1 };
 const flag = { type: "boolean" };
 const selection = {

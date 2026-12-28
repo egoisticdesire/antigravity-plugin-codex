@@ -166,13 +166,17 @@ test("cancelling an unacknowledged background launch prevents submission", integ
   assert.equal(fs.readFileSync(receipt,"utf8"), "received\n");
 });
 
+async function waitForReceipt(receipt) {
+  const deadline = Date.now() + integration.timeout;
+  while (!fs.existsSync(receipt) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(receipt));
+}
+
 test("cancellation closes a pipe inherited by a descendant after CLI exit", integration, async t => {
   const receipt = path.join(makeTempDir(), "receipt");
   const {cwd,call} = client(t, {RECEIPT:receipt});
   const {jobId} = await call("task",{cwd,prompt:"KEEP_PIPE"});
-  const deadline = Date.now() + 3000;
-  while (!fs.existsSync(receipt) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(fs.existsSync(receipt));
+  await waitForReceipt(receipt);
   await call("setup");
   const start = Date.now();
   assert.equal((await call("cancel",{cwd,jobId})).status,"cancelled");
@@ -180,12 +184,44 @@ test("cancellation closes a pipe inherited by a descendant after CLI exit", inte
 });
 
 test("original cwd still retrieves and cancels jobs after workspace removal", integration, async t => {
-  const {cwd,call} = client(t);
+  const receipt = path.join(makeTempDir(),"receipt");
+  const {cwd,call} = client(t,{RECEIPT:receipt});
   const task = await call("task",{cwd,prompt:"ok",background:false});
+  fs.unlinkSync(receipt);
   const active = await call("task",{cwd,prompt:"STALL"});
+  await waitForReceipt(receipt);
   fs.renameSync(cwd, path.join(makeTempDir(), "moved"));
   assert.equal((await call("result",{cwd,jobId:task.jobId})).status,"completed");
   assert.equal((await call("cancel",{cwd,jobId:active.jobId})).status,"cancelled");
+});
+
+test("a missing nested checkout stays reachable only by its original ID and enclosing checkout", integration, async t => {
+  const receipt = path.join(makeTempDir(),"receipt");
+  const {cwd:outer,call} = client(t,{RECEIPT:receipt});
+  const inner = path.join(outer,"inner");
+  const cwd = path.join(inner,"sub");
+  fs.mkdirSync(cwd,{recursive:true});
+  initGitRepo(inner);
+  const scope = {cwd,sessionId:"nested"};
+  const {jobId} = await call("task",{...scope,prompt:"STALL"});
+  const lookup = {...scope,jobId};
+  await waitForReceipt(receipt);
+  fs.renameSync(inner,inner + "-moved");
+  assert.equal((await call("status",lookup)).status,"running");
+  assert.match(await call("status",{...lookup,cwd:outer},true),/Unknown job/);
+  assert.match(await call("status",{...lookup,jobId:jobId.slice(0,-1)},true),/Unknown job/);
+  fs.mkdirSync(inner);
+  assert.match(await call("status",lookup,true),/Unknown job/);
+  initGitRepo(inner);
+  assert.match(await call("cancel",lookup,true),/Unknown job/);
+  fs.renameSync(inner,inner + "-other");
+  fs.renameSync(path.join(outer,".git"),path.join(outer,"saved"));
+  initGitRepo(outer);
+  assert.match(await call("cancel",lookup,true),/Unknown job/);
+  fs.renameSync(path.join(outer,".git"),path.join(outer,"other"));
+  fs.renameSync(path.join(outer,"saved"),path.join(outer,".git"));
+  assert.equal((await call("cancel",lookup)).status,"cancelled");
+  assert.equal(JSON.parse(await call("result",lookup,true)).status,"cancelled");
 });
 
 test("a slow Git collector cannot block MCP ping and can be cancelled", integration, async t => {
@@ -606,7 +642,7 @@ test("a named session survives an MCP reconnect without exposing jobs to another
   const follow = await next.call("task", { ...context, resume: true, prompt: "follow", background: false });
   assert.equal(follow.conversationId, done.conversationId);
   assert.equal((await next.call("cancel", context)).jobId, active.jobId);
-  assert.deepEqual(fs.readdirSync(home), []);
+  assert.deepEqual(fs.readdirSync(home), ["antigravity-history"]);
 });
 
 test("concurrent first connections share a worker and a bounded history", integration, async t => {
@@ -834,7 +870,10 @@ test("an excerpt review never displaces the Rescue candidate", integration, asyn
 
 test("Stop reports only matching background activity without enabling the gate", integration, async t => {
   const home = makeTempDir();
-  const {cwd, call} = client(t, {CODEX_HOME:home});
+  const receipt = path.join(home,"receipt");
+  const {cwd:outer, call} = client(t, {CODEX_HOME:home,RECEIPT:receipt});
+  const cwd = path.join(outer,"sub");
+  fs.mkdirSync(cwd);
   function stop(sessionId, active = false) {
     const result = run(process.execPath, ["plugins/antigravity/scripts/stop-review-gate.mjs"], {
       env: { CODEX_HOME:home, HOME:home },
@@ -845,10 +884,14 @@ test("Stop reports only matching background activity without enabling the gate",
   }
   const args = {cwd, sessionId:"session"};
   const {jobId} = await call("task", {...args, prompt:"STALL"});
+  await waitForReceipt(receipt);
   assert.deepEqual(stop("other"), {});
   assert.ok(stop("session").systemMessage.includes(jobId));
   assert.ok(stop("session", true).systemMessage.includes(jobId));
-  await call("cancel", {...args, jobId});
+  initGitRepo(cwd);
+  assert.deepEqual(stop("session"), {});
+  assert.equal((await call("status",args)).total,0);
+  await call("cancel", {...args, cwd:outer, jobId});
   assert.deepEqual(stop("session"), {});
 });
 
@@ -937,6 +980,78 @@ for (const trusted of [true,false]) {
   });
 }
 
+test("named results survive worker exit and a new process in the same checkout", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home, CODEX_HOME:home, FIXTURE_REPLY:"stored reply", ANTIGRAVITY_SESSION_IDLE_MS:"50"};
+  const first = client(t, env);
+  const nested = path.join(first.cwd,"nested");
+  fs.mkdirSync(nested);
+  const scope = {cwd:nested, sessionId:"stable"};
+  const task = await first.call("task", {...scope, purpose:"consult", prompt:"check", background:false});
+  const gate = await first.call("setup",{cwd:nested, reviewGate:"enable"});
+  assert.equal(gate.reviewGate,true);
+  first.child.stdin.end();
+  await first.closed;
+  const directory = path.join(home,"antigravity-history");
+  const folder = path.join(directory,fs.readdirSync(directory)[0],task.jobId);
+  assert.equal(fs.statSync(folder).mode & 0o077,0);
+  assert.equal(fs.statSync(path.join(folder,"result")).mode & 0o077,0);
+  const metadata = fs.readFileSync(path.join(folder,"metadata"),"utf8");
+  assert.doesNotMatch(metadata,/stored reply|controller|FIXTURE_REPLY|check"/);
+  // A different worker environment guarantees an empty memory cache.
+  const second = client(t,{...env,ANTIGRAVITY_SESSION_IDLE_MS:"800"},first.bin);
+  const fromRoot = {cwd:first.cwd,sessionId:scope.sessionId};
+  const status = await second.call("status",fromRoot);
+  assert.equal(status.total,1);
+  assert.equal(status.reviewGate,false);
+  assert.equal(status.resumeCandidate.conversationId,task.conversationId);
+  assert.equal(status.jobs[0].response,undefined);
+  const recovered = await second.call("result",{...fromRoot,jobId:task.jobId.slice(0,10)});
+  assert.equal(recovered.response,"stored reply");
+  assert.equal(recovered.cwd,nested);
+  const change = await second.call("task",{...fromRoot,conversationId:task.conversationId,prompt:"follow up",
+    model:"gemini-4-neon-low", effort:"low", background:false});
+  assert.equal(change.conversationId,task.conversationId);
+  assert.equal(change.effort,"low");
+  assert.equal(change.taskTitle,task.taskTitle);
+  assert.equal((await second.call("result",{...scope,jobId:task.jobId})).model,null);
+  const again = await second.call("task",{...scope,resume:true,effort:"medium",background:false});
+  assert.equal(again.model,"gemini-4-neon-medium");
+  assert.equal(again.effort,"medium");
+  assert.equal(again.conversationId,task.conversationId);
+  assert.equal((await second.call("status",{...scope,sessionId:"other"})).total,0);
+  assert.equal((await second.call("status",{cwd:nested})).total,0);
+  initGitRepo(nested);
+  assert.equal((await second.call("status",scope)).total,0);
+  assert.match(await second.call("task",{...scope,conversationId:task.conversationId,prompt:"hi"},true),/Unknown/);
+});
+
+test("different workers cannot resume a named thread concurrently", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home, CODEX_HOME:home};
+  const a = client(t,env);
+  const b = client(t,{...env,ANTIGRAVITY_SESSION_IDLE_MS:"2000"},a.bin);
+  const args = {cwd:a.cwd,sessionId:"one",purpose:"consult"};
+  const job = await a.call("task",{...args,prompt:"begin",background:false});
+  const continuation = {...args,conversationId:job.conversationId,prompt:"STALL"};
+  const active = await a.call("task",continuation);
+  assert.equal((await b.call("resume_candidate",{cwd:a.cwd,sessionId:args.sessionId})).busy,true);
+  assert.match(await b.call("task",continuation,true),/busy/);
+  await a.call("cancel",{cwd:a.cwd,sessionId:"one",jobId:active.jobId});
+  assert.equal((await b.call("resume_candidate",{cwd:a.cwd,sessionId:args.sessionId})).busy,false);
+  const workers = [a,b];
+  const attempts = await Promise.all(workers.map(worker => worker.request("tools/call",{
+    name:"antigravity_task",arguments:continuation
+  })));
+  const winners = attempts.filter(result => !result.isError);
+  assert.equal(winners.length,1);
+  assert.match(attempts.find(result => result.isError).content[0].text,/busy/);
+  const owner = workers[attempts.indexOf(winners[0])];
+  const {jobId} = JSON.parse(winners[0].content[0].text);
+  assert.equal((await owner.call("cancel",{cwd:a.cwd,sessionId:args.sessionId,jobId})).status,"cancelled");
+  assert.equal((await b.call("task",{...continuation,prompt:"continue",background:false})).conversationId,job.conversationId);
+});
+
 test("model discovery accepts a new exact ID, validates efforts and preserves defaults", integration, async t => {
   const {call,cwd} = client(t,{FAKE_CATALOG:"Fetching available models...\nfuture-2-max\tFuture (Max)\nfuture-auto\tAutomatic"});
   const setup = await call("setup");
@@ -953,6 +1068,13 @@ test("model discovery accepts a new exact ID, validates efforts and preserves de
   assert.equal((await call("task",{...args,model:"future-auto",effort:undefined,resume:true})).effort,null);
 });
 
+test("anonymous jobs do not create durable history", integration, async t => {
+  const home = makeTempDir();
+  const {call,cwd} = client(t,{HOME:home,CODEX_HOME:home});
+  await call("task",{cwd,prompt:"text",background:false});
+  assert.deepEqual(fs.readdirSync(home),[]);
+});
+
 test("adversarial review validates final structured output even with concatenated CLI turns", integration, async t => {
   const valid = {verdict:"approve",summary:"OK",findings:[],next_steps:[]};
   const json = JSON.stringify(valid);
@@ -965,6 +1087,92 @@ test("adversarial review validates final structured output even with concatenate
   const bad = client(t,{FIXTURE_REPLY:json,NATIVE_RESULT:JSON.stringify({...valid,verdict:"needs-attention"})});
   const failed = await bad.call("task",{cwd:bad.cwd,purpose:"adversarial",prompt:"check",background:false},true);
   assert.match(failed,/Invalid adversarial/);
+});
+
+test("implicit resume inherits the last successful profile of the selected discussion", integration, async t => {
+  const {call,cwd} = client(t);
+  const args = {cwd,sessionId:"inherit",background:false,prompt:"Discuss"};
+  const initial = await call("task",{...args,purpose:"consult",model:"gemini-4-neon-low",effort:"low"});
+  const review = await call("task",{...args,purpose:"review",conversationId:initial.conversationId,
+    model:"gemini-4-neon-high",effort:"high"});
+  await call("task",{...args,purpose:"review"});
+  const candidate = await call("resume_candidate",{cwd,sessionId:args.sessionId});
+  assert.equal(candidate.conversationId,initial.conversationId);
+  assert.equal(candidate.model,review.model);
+  const next = await call("task",{...args,resume:true});
+  assert.equal(next.model,review.model);
+  assert.equal(next.effort,review.effort);
+});
+
+test("changing PATH resolution during a job cannot move its result to a different CLI", integration, async t => {
+  const fallback = makeTempDir();
+  const receipt = path.join(fallback,"receipt");
+  const {call,cwd,bin} = client(t,{PATH:fallback,RECEIPT:receipt});
+  const original = path.join(bin,"agy");
+  const replacement = path.join(fallback,"agy");
+  fs.copyFileSync(original,replacement);
+  fs.copyFileSync(path.join(bin,"package.json"),path.join(fallback,"package.json"));
+  const args = {cwd,sessionId:"pinned"};
+  const task = await call("task",{...args,prompt:"STALL",purpose:"consult"});
+  const deadline = Date.now() + integration.timeout;
+  while (!fs.existsSync(receipt)) {
+    assert.ok(Date.now() < deadline && !t.signal.aborted,"The fake CLI did not receive the prompt.");
+    await new Promise(resolve => setTimeout(resolve,10));
+  }
+  fs.renameSync(original,original+".old");
+  assert.equal((await call("status",args)).total,0);
+  fs.renameSync(original+".old",original);
+  assert.equal((await call("cancel",{...args,jobId:task.jobId})).status,"cancelled");
+});
+
+test("redirected launch alias cannot expose a busy task in its former scope", integration, async t => {
+  const {cwd,call} = client(t);
+  const alias = path.join(cwd,"alias");
+  const next = path.join(cwd,"next");
+  fs.mkdirSync(next);
+  fs.symlinkSync(cwd,alias);
+  const args = {cwd:alias,sessionId:"busy"};
+  const task = await call("task",{...args,purpose:"consult",prompt:"STALL"});
+  try {
+    fs.unlinkSync(alias);
+    fs.symlinkSync(next,alias);
+    assert.equal((await call("status",args)).total,0);
+    assert.deepEqual(await call("resume_candidate",args),{available:false});
+    assert.match(await call("task",{...args,resume:true},true),/Unknown conversation/);
+  } finally {
+    await call("cancel",{...args,cwd,jobId:task.jobId});
+  }
+});
+
+test("named in-memory conversations can continue with a profile inside a checkout", integration, async t => {
+  const repo = makeTempDir();
+  initGitRepo(repo);
+  const home = path.join(repo,".codex");
+  const {cwd,call} = client(t,{CODEX_HOME:home});
+  const args = {cwd,sessionId:"local",background:false,purpose:"consult"};
+  const task = await call("task",{...args,prompt:"Begin"});
+  assert.match(task.historyWarning,/Could not save/);
+  assert.equal(fs.existsSync(home),false);
+  const follow = await call("task",{...args,resume:true});
+  assert.equal(follow.conversationId,task.conversationId);
+  assert.equal(fs.existsSync(home),false);
+});
+
+test("unrelated damaged metadata cannot block a known result or a unique live prefix", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home,CODEX_HOME:home};
+  const first = client(t,env);
+  const args = {cwd:first.cwd,sessionId:"durable"};
+  const saved = await first.call("task",{...args,prompt:"saved",background:false});
+  const broken = await first.call("task",{...args,prompt:"broken",background:false});
+  const base = path.join(home,"antigravity-history");
+  fs.writeFileSync(path.join(base,fs.readdirSync(base)[0],broken.jobId,"metadata"),"{");
+  const second = client(t,{...env,ANTIGRAVITY_SESSION_IDLE_MS:"2000"},first.bin);
+  const result = await second.call("result",{...args,jobId:saved.jobId});
+  assert.equal(result.response,saved.response);
+  await second.call("result",args,true);
+  const active = await second.call("task",{...args,prompt:"STALL"});
+  assert.equal((await second.call("cancel",{...args,jobId:active.jobId.slice(0,16)})).status,"cancelled");
 });
 
 test("a split title quoting a trust prompt cannot mask a real prompt", terminalIntegration, async t => {
@@ -987,4 +1195,283 @@ test("an early naming exit falls back without waiting for the terminal deadline"
   assert.equal(task.status,"completed");
   assert.equal(task.titleApplied,false);
   assert.equal(fs.readFileSync(log,"utf8"),"opened\n");
+});
+
+test("a broken nested Git pointer blocks exact recovery through a deleted folder", integration, async t => {
+  const {cwd,call} = client(t);
+  const parent = path.join(cwd,"parent");
+  const sub = path.join(parent,"sub");
+  fs.mkdirSync(sub,{recursive:true});
+  const args = {cwd:sub,sessionId:"broken-pointer"};
+  const {jobId} = await call("task",{...args,prompt:"check",background:false});
+  fs.rmdirSync(sub);
+  fs.writeFileSync(path.join(parent,".git"),"gitdir: missing\n");
+  assert.match(await call("result",{...args,jobId},true),/ENOENT|Unknown job|Git directory/);
+  assert.equal((await call("result",{...args,cwd,jobId})).status,"completed");
+});
+
+test("model discovery cannot redirect a launch alias to another folder in the checkout", integration, async t => {
+  const receipt = path.join(makeTempDir(),"receipt");
+  const {cwd,call,bin} = client(t,{RECEIPT:receipt,FAKE_CATALOG:"new-high\tNew (High)"});
+  const alias = path.join(cwd,"alias");
+  const sub = path.join(cwd,"sub");
+  fs.mkdirSync(sub);
+  fs.symlinkSync(sub,alias);
+  const cli = path.join(bin,"agy");
+  const swap = "fs.unlinkSync(" + JSON.stringify(alias) + "); fs.symlinkSync(" +
+    JSON.stringify(cwd) + "," + JSON.stringify(alias) + ");";
+  fs.writeFileSync(cli,fs.readFileSync(cli,"utf8").replace('if (process.env.FAKE_CATALOG)',swap + ' if (process.env.FAKE_CATALOG)'));
+  assert.match(await call("task",{cwd:alias,prompt:"check",model:"new-high"},true),/Workspace directory changed/);
+  assert.equal((await call("status",{cwd})).total,0);
+  assert.equal(fs.existsSync(receipt),false);
+});
+
+test("a missing subfolder cannot revive an ID under a different checkout or CLI", integration, async t => {
+  const binB = makeTempDir();
+  const {cwd,call,bin} = client(t,{PATH:binB});
+  const cli = path.join(bin,"agy");
+  fs.copyFileSync(cli,path.join(binB,"agy"));
+  const sub = path.join(cwd,"sub");
+  fs.mkdirSync(sub);
+  const scope = {cwd:sub,sessionId:"fixed"};
+  const task = await call("task",{...scope,prompt:"check",background:false});
+  const lookup = {...scope,jobId:task.jobId};
+  const original = path.join(makeTempDir(),"original");
+  fs.renameSync(cwd,original);
+  assert.equal((await call("result",lookup)).status,"completed");
+  fs.mkdirSync(cwd);
+  initGitRepo(cwd);
+  for (const tool of ["result","status","cancel"]) {
+    assert.match(await call(tool,lookup,true),/Unknown job|changed/);
+  }
+  fs.renameSync(cwd,path.join(makeTempDir(),"replacement"));
+  fs.renameSync(original,cwd);
+  fs.rmdirSync(sub);
+  fs.renameSync(cli,cli+".old");
+  assert.match(await call("result",lookup,true),/Unknown job|changed/);
+  fs.renameSync(cli+".old",cli);
+  assert.equal((await call("result",lookup)).status,"completed");
+});
+
+test("a waiting status cannot combine an old checkout with a new nested repository", integration, async t => {
+  const {cwd,call,request} = client(t);
+  const child = path.join(cwd,"child");
+  fs.mkdirSync(child);
+  const active = await call("task",{cwd:child,prompt:"STALL"});
+  const pending = request("tools/call",{name:"antigravity_status",arguments:{cwd:child,wait:true,timeoutMs:3000}});
+  await request("ping",{});
+  initGitRepo(child);
+  const nested = await call("task",{cwd:child,prompt:"STALL",purpose:"consult"});
+  await call("cancel",{cwd,jobId:active.jobId});
+  const result = await pending;
+  await call("cancel",{cwd:child,jobId:nested.jobId});
+  assert.equal(result.isError,true);
+  assert.match(result.content[0].text,/changed/);
+});
+
+test("exact archived IDs survive deletion of a subfolder only in their original checkout", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home,CODEX_HOME:home};
+  const a = client(t,env);
+  const b = client(t,{...env,ANTIGRAVITY_SESSION_IDLE_MS:"2000"},a.bin);
+  const sub = path.join(a.cwd,"sub");
+  fs.mkdirSync(sub);
+  const args = {cwd:sub,sessionId:"original"};
+  const {jobId} = await a.call("task",{...args,prompt:"saved",background:false});
+  fs.rmdirSync(sub);
+  for (const name of ["result","status","cancel"]) {
+    assert.equal((await b.call(name,{...args,jobId})).status,"completed");
+  }
+  await b.call("result",{...args,jobId:jobId.slice(0,16)},true);
+  await b.call("result",{...args,jobId,cwd:path.join(a.cwd,"other")},true);
+  await b.call("result",{...args,jobId,sessionId:"other"},true);
+  fs.renameSync(path.join(a.cwd,".git"),path.join(a.cwd,"old"));
+  initGitRepo(a.cwd);
+  await b.call("result",{...args,jobId},true);
+});
+
+test("recreating a subdirectory preserves the latest profile and redirecting it never restores an older turn", integration, async t => {
+  const {cwd,call} = client(t);
+  const sub = path.join(cwd,"sub");
+  fs.mkdirSync(sub);
+  const args = {cwd,sessionId:"original"};
+  const task = {purpose:"consult",prompt:"check",background:false};
+  const initial = await call("task",{...args,...task,model:"gemini-4-neon-low"});
+  const nested = {...args,cwd:sub};
+  const latest = await call("task",{...nested,...task,conversationId:initial.conversationId,model:"gemini-4-neon-high"});
+  fs.renameSync(sub,sub+"-saved");
+  fs.mkdirSync(sub);
+  assert.equal((await call("result",nested)).jobId,latest.jobId);
+  assert.equal((await call("resume_candidate",nested)).model,latest.model);
+  const next = await call("task",{...nested,resume:true,background:false});
+  assert.equal(next.model,latest.model);
+  fs.rmdirSync(sub);
+  fs.symlinkSync(cwd,sub);
+  assert.equal((await call("resume_candidate",nested)).available,false);
+  assert.match(await call("task",{...nested,conversationId:initial.conversationId},true),/Unknown conversation/);
+  assert.equal((await call("resume_candidate",args)).jobId,next.jobId);
+});
+
+test("an older redirected launch never hides a later visible continuation", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home,CODEX_HOME:home};
+  const a = client(t,env);
+  const b = client(t,{...env,ANTIGRAVITY_SESSION_IDLE_MS:"2000"},a.bin);
+  const pathA = path.join(a.cwd,"alias");
+  const pathB = path.join(a.cwd,"folder");
+  fs.mkdirSync(pathB);
+  fs.symlinkSync(a.cwd,pathA);
+  const main = {cwd:a.cwd,sessionId:"test"};
+  const alias = {...main,cwd:pathA};
+  const start = {purpose:"consult",background:false,prompt:"check"};
+  const old = await a.call("task",{...main,...start});
+  const initial = await a.call("task",{...alias,...start});
+  const continuation = {...main,conversationId:initial.conversationId};
+  const active = await a.call("task",{...continuation,prompt:"STALL"});
+  fs.unlinkSync(pathA);
+  fs.symlinkSync(pathB,pathA);
+  const snapshot = await a.call("status",alias);
+  const cancelled = await a.call("cancel",alias);
+  assert.equal(cancelled.jobId,active.jobId);
+  assert.equal(snapshot.active,1);
+  assert.deepEqual(snapshot.jobs.map(item => item.jobId),[active.jobId,old.jobId]);
+  assert.equal(snapshot.resumeCandidate.jobId,active.jobId);
+  assert.equal((await a.call("resume_candidate",alias)).available,false);
+  const next = await a.call("task",{...continuation,...start,model:"gemini-4-neon-low"});
+  for (const {call} of [a,b]) {
+    const status = await call("status",alias);
+    assert.equal(status.resumeCandidate.jobId,next.jobId);
+    assert.equal((await call("resume_candidate",alias)).jobId,next.jobId);
+    assert.equal((await call("result",alias)).jobId,next.jobId);
+  }
+  const again = await b.call("task",{...alias,resume:true,background:false});
+  assert.equal(again.conversationId,initial.conversationId);
+  assert.equal(again.model,next.model);
+});
+
+test("a submitted continuation stays busy when its worker dies before the CLI exits", integration, async t => {
+  const home = makeTempDir();
+  const env = {HOME:home,CODEX_HOME:home,TMPDIR:home};
+  const first = client(t,env);
+  const scope = {cwd:first.cwd,sessionId:"crash"};
+  const start = await first.call("task",{...scope,prompt:"first",purpose:"consult",background:false});
+  const receipt = path.join(home,"receipt");
+  const args = {...scope,conversationId:start.conversationId,prompt:"STALL",background:false};
+  const entry = new URL("../plugins/antigravity/scripts/lib/jobs.mjs",import.meta.url);
+  const worker = spawn(process.execPath,["--input-type=module","-e",
+    'import {runTool} from ' + JSON.stringify(entry.href) +
+    ';await runTool("antigravity_task",JSON.parse(process.argv[1]),new AbortController().signal);',JSON.stringify(args)],
+    {env:{...env,RELEASE_ON_FILE:"1",RECEIPT:receipt,PATH:[first.bin,path.dirname(process.execPath),"/usr/bin","/bin"].join(path.delimiter)},
+      stdio:["ignore","ignore","inherit"]});
+  const exit = new Promise(resolve => worker.once("close",resolve));
+  const deadline = Date.now() + integration.timeout;
+  try {
+    while (!fs.existsSync(receipt)) {
+      assert.equal(worker.exitCode,null);
+      assert.ok(Date.now() < deadline);
+      await new Promise(resolve => setTimeout(resolve,10));
+    }
+    worker.kill("SIGKILL");
+    await exit;
+    const busy = await first.call("resume_candidate",scope);
+    assert.equal(busy.busy,true);
+    assert.match(await first.call("task",{...args,prompt:"duplicate"},true),/busy/);
+  } finally {
+    if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+    await exit;
+    fs.writeFileSync(receipt+".release","");
+  }
+  while ((await first.call("resume_candidate",scope)).busy) {
+    assert.ok(Date.now() < deadline);
+    await new Promise(resolve => setTimeout(resolve,10));
+  }
+  assert.equal((await first.call("task",{...args,prompt:"after exit"})).status,"completed");
+});
+
+test("a hidden running consultation prevents implicit fallback to an earlier discussion", integration, async t => {
+  const {cwd,call} = client(t);
+  const root = {cwd,sessionId:"redirect"};
+  const alias = {...root,cwd:path.join(cwd,"alias")};
+  const target = path.join(cwd,"target");
+  fs.mkdirSync(target);
+  fs.symlinkSync(cwd,alias.cwd);
+  const first = await call("task",{...root,purpose:"consult",prompt:"first",background:false});
+  const running = await call("task",{...alias,purpose:"consult",prompt:"STALL"});
+  try {
+    fs.unlinkSync(alias.cwd);
+    fs.symlinkSync(target,alias.cwd);
+    assert.deepEqual(await call("resume_candidate",alias),{available:false});
+    assert.equal((await call("status",alias)).resumeCandidate,null);
+    assert.match(await call("task",{...alias,resume:true},true),/Unknown conversation|busy/);
+    assert.equal((await call("task",{...alias,conversationId:first.conversationId,background:false})).status,"completed");
+  } finally {
+    await call("cancel",{...root,jobId:running.jobId});
+  }
+});
+
+test("follow-up commands use the current checkout when the launch directory becomes a nested repo", integration, async t => {
+  const {cwd,call} = client(t);
+  const child = path.join(cwd,"sub");
+  fs.mkdirSync(child);
+  const original = await call("task",{cwd:child,prompt:"check",background:false});
+  initGitRepo(child);
+  const [job] = (await call("status",{cwd})).jobs;
+  assert.equal(job.cwd,child);
+  assert.equal(job.jobId,original.jobId);
+  const location = /^[a-zA-Z0-9_./:-]+$/.test(cwd) ? " --cwd " + cwd : "";
+  assert.deepEqual(job.followUps,["$antigravity:result " + job.jobId + location]);
+  assert.deepEqual((await call("result",{cwd,jobId:job.jobId})).followUps,job.followUps);
+  const spaced = path.join(cwd,"another folder");
+  fs.mkdirSync(spaced);
+  const [listed] = (await call("status",{cwd:spaced})).jobs;
+  assert.equal(listed.cwd,child);
+  assert.equal(listed.followUpCwd,spaced);
+  assert.deepEqual(listed.followUps,["$antigravity:result " + listed.jobId]);
+  const saved = await call("result",{cwd:listed.followUpCwd,jobId:listed.jobId});
+  assert.equal(saved.followUpCwd,spaced);
+  assert.equal(saved.response,original.response);
+});
+
+test("Stop rechecks the approved folder after CLI startup before sending the snapshot", integration, async t => {
+  const home = makeTempDir();
+  const receipt = path.join(home,"receipt");
+  const {bin,cwd,call} = client(t,{CODEX_HOME:home,RECEIPT:receipt,GATE_VERDICT:"ALLOW: ok"});
+  const sub = path.join(cwd,"sub");
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(cwd,"change"),"approved change");
+  const hook = (event,name) => {
+    const result = run(process.execPath,["plugins/antigravity/scripts/" + name + ".mjs"],{
+      env:{HOME:bin,CODEX_HOME:home,PATH:[bin,path.dirname(process.execPath),"/usr/bin","/bin"].join(path.delimiter)},
+      input:JSON.stringify({hook_event_name:event,prompt:"review",cwd:sub,session_id:"swap",turn_id:"test",stop_hook_active:false})
+    });
+    assert.equal(result.status,0,result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  await call("setup",{cwd:sub,reviewGate:"enable"});
+  const hint = hook("UserPromptSubmit","command-alias").hookSpecificOutput.additionalContext;
+  const gateTurn = hint.match(/gateTurn=([a-f0-9]{64})/)[1];
+  const {snapshotDigest} = await call("setup",{cwd:sub,reviewGate:"preview"});
+  await call("setup",{cwd:sub,reviewGate:"approve",gateTurn,snapshotDigest});
+  const executable = path.join(bin,"agy");
+  const fixture = fs.readFileSync(executable,"utf8");
+  writeExecutable(executable,fixture.replace("const emit =", "const folder = " + JSON.stringify(sub) +
+    "; fs.renameSync(folder,folder+'-old'); fs.mkdirSync(folder);\nconst emit ="));
+  assert.equal(hook("Stop","stop-review-gate").decision,"block");
+  assert.ok(fs.existsSync(sub+"-old"));
+  assert.equal(fs.existsSync(receipt),false);
+});
+
+test("a foreground reply uses the original checkout after its folder becomes a nested repository", integration, async t => {
+  const {cwd,bin,call} = client(t);
+  const sub = path.join(cwd,"sub");
+  fs.mkdirSync(sub);
+  const executable = path.join(bin,"agy");
+  const fixture = fs.readFileSync(executable,"utf8");
+  writeExecutable(executable,fixture.replace("  const response =", "  fs.mkdirSync(" +
+    JSON.stringify(path.join(sub,".git")) + ");\n  const response ="));
+  const task = await call("task",{cwd:sub,purpose:"consult",prompt:"check",background:false});
+  assert.equal(task.status,"completed");
+  assert.equal(task.cwd,sub);
+  assert.equal(task.followUpCwd,fs.realpathSync.native(cwd));
+  assert.equal((await call("result",{cwd:task.followUpCwd,jobId:task.jobId})).response,task.response);
 });

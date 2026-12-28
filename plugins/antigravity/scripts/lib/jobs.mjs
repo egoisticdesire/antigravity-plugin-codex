@@ -1,4 +1,3 @@
-import { companionTitle, projectFor } from "./conversations.mjs";
 import { parseVerdict } from "./verdict.mjs";
 import { checkoutBoundary, directoryIdentity, verifyBoundary, verifyDirectory } from "./fs.mjs";
 import { fork } from "node:child_process";
@@ -8,8 +7,10 @@ import path from "node:path";
 import os from "node:os";
 import { reviewGate, prepareGate, digest, gateTurn, takeDecision } from "./gate.mjs";
 import { buildPrompt } from "./requests.mjs";
-import { activeJobs, activeTask, candidateInfo, inspect, resumeCandidate, recordJob, report, finish } from "./history.mjs";
+import { activeJobs, activeTask, candidateInfo, inspect, resumeCandidate, recordJob, report, settledReport, finish } from "./history.mjs";
+import { companionTitle, projectFor } from "./conversations.mjs";
 import { cliPath, selectProfile } from "./profiles.mjs";
+import { fullResult, historyScope } from "./journal.mjs";
 import { runAgy } from "./agy.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
@@ -75,7 +76,7 @@ async function reviewInput(name, root, args, signal, expected = undefined) {
   try {
     const snapshot = await collection;
     signal.throwIfAborted();
-    verifyDirectory(root);
+    verifyDirectory(root,args.cwd);
     verifyDirectory(snapshot.repository);
     verifyDirectory(snapshot.gitDir);
     verifyBoundary(root.root, boundary, snapshot.repository);
@@ -92,7 +93,7 @@ export async function gateSnapshot(root, signal) {
   return { input, snapshotDigest: digest(input) };
 }
 
-/** Jobs and continuation handles belong to the current MCP connection. */
+/** Bind job lookups to the checkout without widening the exact Stop approval. */
 export async function runTool(name, args, signal, expected = undefined, worker = "") {
   if (args.cwd !== undefined && !path.isAbsolute(args.cwd)) throw new Error("Expected an absolute workspace directory.");
   if (["antigravity_status", "antigravity_result", "antigravity_cancel"].includes(name)) {
@@ -103,8 +104,11 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   if (expected && (expected.root !== root.root || expected.key !== root.key)) {
     throw new Error("Workspace directory changed during collection.");
   }
+  const executable = cliPath(false);
+  const scope = root && !setup ? historyScope(root, executable) : undefined;
+  if (expected?.scope && !setup && expected.scope !== scope) throw new Error("Git checkout boundary changed during collection.");
   if (name === "antigravity_resume_candidate") {
-    const candidate = candidateInfo(root, args.sessionId);
+    const candidate = candidateInfo(root, args.sessionId, args.cwd);
     return { available: Boolean(candidate?.conversationId), ...candidate };
   }
   const prepare = ["approve", "skip"].includes(args.reviewGate);
@@ -128,12 +132,11 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   if (args.purpose === "transfer" && (args.resume || args.conversationId)) {
     throw new Error("A handoff must start a fresh conversation.");
   }
-  if (args.resume && activeTask(root, args.sessionId)) {
+  if (args.resume && activeTask(root, args.sessionId, args.cwd)) {
     throw new Error("A task is busy. Check status before resuming or select an idle conversation by ID.");
   }
   const continuing = args.resume || args.conversationId;
-  const executable = cliPath(false);
-  const previous = continuing ? resumeCandidate(root, args.sessionId, args.conversationId) : null;
+  const previous = continuing ? resumeCandidate(root, args.sessionId, args.conversationId, args.cwd) : null;
   if (continuing && !previous) throw new Error("Unknown conversation in this workspace.");
   const conversationId = previous?.result.conversationId;
   const kind = name.slice("antigravity_".length);
@@ -151,6 +154,10 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   finally { pending.delete(selection); }
   signal.throwIfAborted();
   const {profile, profiles, catalogSource} = selected;
+  if (scope) {
+    verifyDirectory(root,args.cwd);
+    if (scope !== historyScope(root)) throw new Error("Git checkout boundary changed during collection.");
+  }
   const running = activeJobs();
   if (running.length + pending.size >= maxRunning) throw new Error("Too many active audits.");
   if (setup) {
@@ -163,7 +170,11 @@ export async function runTool(name, args, signal, expected = undefined, worker =
     }
     return { status: "ready", profile, profiles, catalogSource, reviewGate: root ? reviewGate(root) : undefined };
   }
-  if (previous && running.some(job => job.conversationId === conversationId)) throw new Error("Conversation is busy.");
+  if (previous) {
+    if ((args.resume && activeTask(root, args.sessionId, args.cwd)) || running.some(job => job.conversationId === conversationId)) {
+      throw new Error("Conversation is busy.");
+    }
+  }
   let input = args.prompt ?? "Continue the previous discussion with the next unresolved step. Give read-only advice using only the prior evidence.";
   let summary = { adversarial: "Adversarial excerpt review", consult: "Read-only consultation", patch: "Proposed patch", transfer: "Context handoff", review: "Selected text review" }[purpose];
   if (name !== "antigravity_task") {
@@ -180,19 +191,24 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   const controller = new AbortController();
   const job = {
     kind, purpose, phase: "starting", summary, excerptReview: purpose === "review" || purpose === "adversarial",
-    sessionId: args.sessionId, startedAt: new Date().toISOString(),
+    scope, sessionId: args.sessionId, startedAt: new Date().toISOString(),
     jobId: randomUUID(), workspace:root, originalCwd:args.cwd, controller, profile, conversationId, status: "running",
     digest: digest(input), done: null, result: null, error: undefined
   };
-  const prior = previous?.result;
+  const prior = previous && fullResult(previous);
   const thread = previous ? {
     workspace:root.root, projectId:prior.projectId, title:prior.taskTitle, named:prior.titleApplied
   } : {
     workspace:root.root, projectId:projectFor(root.root), title:companionTitle(args.focus ?? args.prompt ?? summary)
   };
-  recordJob(job);
+  recordJob(job, previous, args.conversationId);
   job.done = runAgy({ executable, prompt, profile, conversationId, thread, structured:purpose === "adversarial", signal:controller.signal,
-    onReady: () => { job.phase = "awaiting-response"; } }).then(result => {
+    onReady: pid => {
+      verifyDirectory(root);
+      if (scope !== historyScope(root)) throw new Error("Git checkout boundary changed before submission.");
+      job.claim?.track(pid);
+      job.phase = "awaiting-response";
+    } }).then(result => {
     job.result = result;
     if (purpose === "adversarial") job.result.review = parseVerdict(result.response);
     finish(job, "completed");
@@ -209,7 +225,7 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   signal.addEventListener("abort", abort, { once: true });
   try {
     await job.done;
-    return report(job, true);
+    return settledReport(job, true);
   } finally {
     signal.removeEventListener("abort", abort);
   }
@@ -249,7 +265,7 @@ export async function runStop(root, sessionId, turnId, signal) {
   const abort = () => controller.abort();
   signal.addEventListener("abort", abort, {once:true});
   const job = {
-    kind:"stop_review", summary:"Antigravity Stop Gate Review", purpose:"review", phase:"starting",
+    kind:"stop_review", scope:historyScope(root, executable), summary:"Antigravity Stop Gate Review", purpose:"review", phase:"starting",
     jobId:randomUUID(), sessionId: /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(sessionId) ? sessionId : "stop-" + digest(sessionId), workspace:root, originalCwd:root.root, profile:{}, controller,
     status:"running", startedAt:new Date().toISOString(), digest:decision.value,
     result:null, done:null, error:undefined
@@ -259,11 +275,13 @@ export async function runStop(root, sessionId, turnId, signal) {
     "Block only for a material defect supported by this snapshot that must be fixed before stopping. Ignore minor cleanup, style and speculation. With no blocking risk return a single line ALLOW: <reason>. Otherwise return BLOCK: <file:line, trigger, impact and fix>.",
     snapshot.input
   ].join("\n\n");
-  const retrieval = process.platform === "win32" ? "" :
+  const resultHint = () => process.platform === "win32" && job.historyWarning ? "" :
     " Full output: `$antigravity:result " + job.jobId + " --session-id " + job.sessionId + "`.";
   recordJob(job);
   const thread = {workspace:root.root, projectId:projectFor(root.root), title:companionTitle(job.summary)};
   job.done = runAgy({executable, prompt, thread, profile:{}, conversationId:null, signal:controller.signal, onReady: () => {
+    verifyDirectory(root);
+    if (job.scope !== historyScope(root)) throw new Error("Checkout or CLI changed before Stop submission.");
     decision.verify();
     job.phase = "awaiting-response";
   }}).then(async result => {
@@ -279,6 +297,7 @@ export async function runStop(root, sessionId, turnId, signal) {
     decision.verify();
     if (current.snapshotDigest !== decision.value) throw new Error("Changes during review invalidated the Antigravity verdict.");
     finish(job, "completed");
+    const retrieval = resultHint();
     if (!blocked) return retrieval ? {systemMessage:"Antigravity Stop review passed." + retrieval} : {};
     const details = verdict.slice("BLOCK:".length).trim();
     const feedback = details.slice(0, maxFeedbackChars);
@@ -291,7 +310,7 @@ export async function runStop(root, sessionId, turnId, signal) {
     job.error = error.message;
     finish(job, controller.signal.aborted ? "cancelled" : "failed");
     const message = error.message.startsWith("Invalid Antigravity verdict.") ? "Invalid Antigravity verdict." : "Antigravity stop review incomplete.";
-    return block(message + retrieval);
+    return block(message + resultHint());
   }).finally(() => signal.removeEventListener("abort", abort));
   return job.done;
 }

@@ -108,7 +108,7 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
               init.permission_mode !== "request-review" || fs.realpathSync(init.cwd) !== fs.realpathSync(cwd)) {
             throw new Error("Unexpected Antigravity session, model, effort, directory or permissions.");
           }
-          onReady();
+          onReady(child.pid);
           const message = { event: "user", message: { content: prompt } };
           child.stdin.end(prompt ? JSON.stringify(message) + "\n" : "");
           return;
