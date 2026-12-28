@@ -145,7 +145,7 @@ Direct skill mentions work without either hook. Recheck trust after updates.
 - `--base REF` selects committed changes from the merge base to HEAD. It conflicts with `--scope working-tree`. With `--scope branch`, Git can also infer the base. Use `--scope auto` to select a branch comparison only when the working tree is clean.
 - Trailing focus text guides the reviewer. It never narrows the material sent. For one file, selected hunks or staged-only changes, ask Codex to send just the sanitized excerpt.
 - Without an explicit mode, interactive reviews estimate the Git scope and ask whether to wait or run in the background. Waiting is recommended for tiny changes across one or two files.
-- `--wait` polls a single job. `--background` returns its ID. Supply `--session-id ID` consistently across launches and lookups to select a named session. Keep the original workspace path.
+- `--wait` polls a single job. `--background` returns its ID. Supply `--session-id ID` consistently across launches and lookups to select a named session. Within a Git checkout you can use any subdirectory for job lookups.
 - Supply `--model ID` and `--effort LEVEL` only when needed. Without overrides the CLI selects its profile. Put a standalone `--` before literal text that looks like options.
 - `$antigravity:status JOB_ID --wait --timeout-ms 30000` waits once. Without an ID it waits on jobs active at the start of that poll. Status, result and cancel accept a unique job ID prefix within the original workspace and session. Status includes the phase, summary and next commands. It lists all running jobs and the ten most recent terminal jobs. Use `--all` for retained history.
 - `$antigravity:result JOB_ID --wait` polls that job until terminal. The per-poll timeout accepts 0 to 120000 ms. The default is 20000 ms. Zero requests an immediate check.
@@ -159,7 +159,10 @@ review. Use `--fresh` to start over. These three choices are mutually exclusive.
 When a candidate exists and no mode was specified, interactive Rescue asks once
 whether to continue or start fresh. Excerpt reviews never replace the candidate.
 An active task blocks implicit continuation. Use an explicit ID for another idle conversation.
-A continuation keeps the previous profile. Pass new evidence explicitly.
+A continuation keeps the previous profile by default. To change it explicitly,
+supply the new model ID and optional matching effort. An effort alone selects
+the matching suffix in the previous model family when available. Prior results
+keep their own profile. Pass new evidence explicitly.
 
 The default and `--read-only` request advice. With an explicit `--write` request,
 Antigravity proposes a patch. Codex remains responsible for verifying, applying
@@ -171,6 +174,27 @@ for secrets and sends only the authorized handoff. This consumes a real model
 turn. It does not import private Codex state or reproduce the full transcript.
 Continue with the returned conversation ID. Opening it manually in
 `agy --conversation ID` uses the external CLI's own permissions.
+
+### Find an Antigravity conversation
+
+Run `agy agentview "Antigravity Companion Task"` to search the CLI history.
+To reopen one conversation, use `agy --conversation ID` with its returned ID.
+The Antigravity Desktop sidebar and search can omit CLI conversations even
+when the Desktop index contains the project, title and messages.
+
+The plugin selects the closest matching local folder in
+`~/.gemini/config/projects`. If two projects match equally well or no folder
+matches, the CLI chooses its default. Register the repository folder in
+Antigravity to associate future tasks with that project. Resuming a task
+preserves its original project and title.
+
+On macOS and Linux with `/usr/bin/script`, the plugin tries to name a new
+conversation in a private terminal before sending the first prompt. It runs
+`/rename` from the workspace. The title includes up to 56 characters of
+the focus, task prompt or review summary. Keep sensitive details out of
+those opening words. The plugin never accepts a workspace trust prompt.
+If the CLI cannot confirm a name, the audit can still run without one.
+Windows supports project selection without automatic naming.
 
 ### Optional stop review
 
@@ -198,7 +222,7 @@ This consumes Antigravity quota. On macOS and Linux the worker that accepted
 approval keeps the full Stop result under the host session ID. Retrieve it with
 `$antigravity:result` in that session. Stop jobs cannot resume. If the worker
 has expired, the hook requests a follow-up without starting another review.
-On Windows the hook runs locally without shared history. A verdict with no material blocking issue allows completion after a
+On Windows the hook runs locally without a shared worker. The result command becomes available when the hook saves the job to the Codex profile. A verdict with no material blocking issue allows completion after a
 second snapshot check. Material findings, stale snapshots and errors request a Codex
 follow-up. Stop never forwards chat messages and does not authorize edits.
 Without a decision on an armed turn, a dirty checkout requests manual preflight instead
@@ -261,7 +285,12 @@ without sending code, enter this in chat.
 $antigravity:setup --model gemini-4-neon-low --effort low
 ```
 
-| Family | Model ID or prefix | Available suffixes in the plugin |
+Setup queries `agy models`. New model IDs can be used without updating the
+plugin when the CLI lists them. The table shows the bundled fallback for
+an unavailable catalog. A future `-max` or `-none` profile requires a matching
+catalog entry. The CLI must confirm the requested model at startup.
+
+| Family | Model ID or prefix | Bundled suffixes |
 | --- | --- | --- |
 | Gemini Neon | `gemini-4-neon-` | `low`, `medium`, `high`, `xhigh` |
 | Gemini Carbon | `gemini-4-carbon-` | `low`, `medium`, `high` |
@@ -272,9 +301,9 @@ $antigravity:setup --model gemini-4-neon-low --effort low
 | Orchestrator (Neon) | `gemini-pro-orchestrator-neon` | Use the exact ID and omit effort |
 | Orchestrator (Carbon) | `gemini-pro-orchestrator` | Use the exact ID and omit effort |
 
-The plugin forwards only the overrides you supply. If you supply both, the
+For a fresh conversation the plugin forwards only the overrides you supply. If you supply both, the
 effort must match the model ID. An effort alone may be rejected by the current
-model. The plugin does not switch models to accommodate the requested effort.
+model. The plugin never downgrades a requested effort.
 
 ## Data handling and limits
 
@@ -290,11 +319,15 @@ diff command or text conversion, automatic review stops because the raw
 content may differ from what Git normally displays. Use a sanitized excerpt
 for filtered, sensitive or narrowly scoped reviews.
 
-The plugin starts `agy` in a temporary directory with plan mode, slash expansion
+The audit process starts `agy` in a temporary directory with slash expansion
 disabled and session deny rules for commands, file operations, MCP and URL access.
 It checks the working directory, permission mode and requested model before
 sending the prompt. It rejects reported tool and subagent steps. These checks
 depend on the CLI's enforcement and do not provide operating-system isolation.
+A selected project can add its folders and instructions to the CLI context.
+The temporary working directory does not exclude project resources.
+Adversarial reviews request the bundled JSON Schema from the CLI and verify
+the final structured verdict locally, including consistency with the findings.
 
 | Limit | Behavior |
 | --- | --- |
@@ -303,7 +336,7 @@ depend on the CLI's enforcement and do not provide operating-system isolation.
 | Parallelism | Four concurrent operations per worker, including Git collection. Connection-local setup probes share the anonymous limit. |
 | Runtime | Up to 60 seconds for Git collection and 15 minutes per CLI run |
 | CLI output | Up to 16 MiB of streamed output per run |
-| Job history | Up to 64 jobs per worker. New jobs can evict old finished jobs. |
+| Job history | Up to 64 jobs in memory per worker. Named sessions also retain finished jobs on disk. |
 
 The plugin rejects unmerged working trees, non-UTF-8 Git output, detected binary patches, skipped untracked content, dirty
 submodules and changed Git links. Split large reviews into labeled excerpts
@@ -323,21 +356,29 @@ running tests, confirming findings and making authorized changes. The transfer s
 
 ### How long can I reconnect?
 
-Keep the same absolute directory, plugin installation, launch environment and `sessionId`. Choose a
-unique ID per chat. Session IDs partition jobs for one local account and are
-not authentication credentials. Use the same ID for every launch and lookup.
-An omitted ID never searches named sessions.
+Use a unique `--session-id` per chat and keep it for follow-ups. Inside Git,
+jobs belong to one checkout, including its subdirectories. A linked worktree
+or a nested repository has separate history. Outside Git, use the original
+directory. Session IDs partition jobs for one local account and do not
+authenticate users.
 
-On macOS and Linux, named sessions with the same CLI environment share a private Unix socket worker under
-`/tmp`. It keeps job output and conversation handles in memory, so reconnecting
-after a stdio restart can recover an active job. A different PATH or Git configuration in the environment selects a separate worker. The worker exits after an idle
-check with no running jobs or connected requests (15 minutes by default).
-After worker exit, restart or a plugin version change, the local handles
-expire. Antigravity may retain its own conversations.
+The plugin saves finished jobs for named sessions under `antigravity-history`
+in your Codex profile. To retrieve them after a restart, use the same checkout,
+session ID, local account and CLI path. No separate prompt file is saved.
+Titles can include prompt excerpts and results can quote code. Saved jobs
+are not automatically deleted. Anonymous jobs stay in memory on the original
+connection. Antigravity has its own conversation history. Stop approval
+remains specific to the exact directory.
 
-Anonymous jobs and Windows jobs belong to the original connection. Disconnecting
-stops these jobs and releases their history. A `jobId` refers to an execution.
-Use the returned `conversationId` for discussion of manual reviews and tasks only. Automatic Stop reviews cannot be resumed.
+On macOS and Linux, a named session can reconnect to running jobs through a
+private worker with the same launch environment. The worker exits after
+15 idle minutes by default. Windows requires the original connection for
+running jobs. A restart cannot recover a killed process or its unfinished work.
+Check `historyWarning` if a result could not be saved. Keep the Codex profile
+outside Git checkouts.
+
+Use `jobId` for one execution and `conversationId` for a follow-up to a
+successful manual review or task. Automatic Stop reviews cannot be resumed.
 
 ### How does this differ from the source plugins?
 

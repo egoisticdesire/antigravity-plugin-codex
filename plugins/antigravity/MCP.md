@@ -1,8 +1,7 @@
 # MCP tool reference
 
 The examples below are JSON arguments for individual tools. Replace the sample
-paths and IDs with values from the current session. All job operations require
-the same absolute workspace directory used at launch.
+paths and IDs with values from the current session. Use an absolute directory in the same Git checkout for job operations. Outside Git use the same directory. Always keep the original session ID.
 
 | Tool | Required arguments | Optional arguments |
 | --- | --- | --- |
@@ -28,8 +27,10 @@ the decision once. A skip makes no external request.
 A prompt is required except on a read-only continuation. Task purposes are `adversarial` (structured excerpt review), `review` (default for new tasks), `consult` (default on
 continuation), `patch` and `transfer`. Transfer always starts fresh. For a
 follow-up, specify `conversationId` or `resume: true`, never both.
-`antigravity_resume_candidate` returns `available` and, when available, the
-latest eligible non-review task's IDs, profile and busy flag without contacting the model.
+`antigravity_resume_candidate` selects the discussion of the latest eligible
+non-review task without contacting the model. It returns `available` and,
+when available, that discussion's latest successful job ID, conversation ID,
+profile and busy flag. A subsequent review in the same discussion can update the profile.
 An active task in this scope returns busy with its job ID instead of a candidate.
 Implicit continuation waits for the caller to retry when the task finishes.
 
@@ -83,9 +84,52 @@ Adversarial reviews require a JSON verdict, summary, findings and next steps.
 Only a validated reply has a parsed `review` field. Malformed replies fail
 with an error and retain the raw response for inspection.
 
+When the CLI reports exhausted quota, the job error includes the reset interval
+if the CLI provides one. The interval is relative to the failure time, even in
+saved results. An HTTP 429 without a quota message is reported as a rate limit.
+The plugin's 15-minute CLI timeout is separate. Failed jobs are never retried
+automatically.
+
+## Catalog and retention
+
+Setup returns `profiles` and `catalogSource` (`cli` or `bundled`). The model
+field accepts an exact ID. New profiles require a matching entry from
+`agy models`. The CLI must confirm the selected ID before receiving the prompt.
+
+The plugin saves finished jobs for named sessions under `antigravity-history`
+in your Codex profile. To retrieve them after a restart, use the same checkout,
+session ID, local account and CLI path. No separate prompt file is saved.
+Titles can include prompt excerpts and results can quote code. Saved jobs
+are not automatically deleted. Anonymous jobs stay in memory on the original
+connection. Antigravity has its own conversation history. Stop approval
+remains specific to the exact directory.
+
+A `historyWarning` on a job indicates a local storage or cleanup issue.
+Adversarial requests pass `--json-schema`. When present, the CLI's final
+`structured_output` supplies the response for local validation.
+
+## Project and title
+
+Completed results include `projectId` when a local project was selected,
+`titleApplied` to indicate CLI confirmation, and `conversationTitle` when
+confirmed. The local `taskTitle` remains available if naming fails. A resumed task keeps the original title and project. Setup probes and
+snapshot previews do not start a naming session. Use `conversationId` to
+resume a task even when the Desktop sidebar omits CLI conversations.
+
 ## Track a background job
 
-Job lookups accept a full ID or a unique prefix in the same workspace and session. For a missing workspace use the exact ID and original path.
+Job lookups accept a full ID or a unique prefix in the same workspace and session.
+Use the full ID to bypass unrelated damaged entries. A prefix must be unique
+across all matching entries. For a deleted subfolder use the exact ID and original
+path while the checkout still exists. If the entire checkout is gone, only the
+original worker can recover a job it still holds in memory.
+
+Each job reports its launch directory in `cwd` and the directory to use for
+subsequent calls in `followUpCwd`. Pass that value as `cwd` even when a
+command omits the path because it contains spaces or other special characters.
+If the workspace changes during a foreground task or cancellation, the result
+uses a verified directory in the original scope. If none is available,
+`followUpCwd` is `null` and `followUps` is empty. The outcome is still returned.
 
 By default, a launch returns `jobId` and `status`. Pass the following arguments
 to `antigravity_status`, `antigravity_result` or `antigravity_cancel`.
@@ -112,7 +156,8 @@ A `stop_review` result's conversation ID is informational only. It cannot be res
 }
 ```
 
-Only one continuation can run on the same conversation at a time. Omitted
-overrides carry over from the original request. Start a new conversation to
-change them. A `jobId` identifies one execution. A `conversationId` identifies
+Only one continuation can run on the same conversation at a time.
+Omit both profile fields to inherit the latest successful selection. Pass
+`model` to replace it, optionally with a matching `effort`. An effort alone
+changes the suffix of an explicitly selected model when supported. A `jobId` identifies one execution. A `conversationId` identifies
 the discussion across executions.

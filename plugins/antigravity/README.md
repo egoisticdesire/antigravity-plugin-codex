@@ -57,6 +57,27 @@ Codex handles authorized edits. Transfer sends an approved summary to a new
 conversation. Use `--thread-id ID` with Rescue for a specific follow-up.
 An external `agy --conversation ID` session has its own permissions.
 
+## Find an Antigravity conversation
+
+Run `agy agentview "Antigravity Companion Task"` to search the CLI history.
+To reopen one conversation, use `agy --conversation ID` with its returned ID.
+The Antigravity Desktop sidebar and search can omit CLI conversations even
+when the Desktop index contains the project, title and messages.
+
+The plugin selects the closest matching local folder in
+`~/.gemini/config/projects`. If two projects match equally well or no folder
+matches, the CLI chooses its default. Register the repository folder in
+Antigravity to associate future tasks with that project. Resuming a task
+preserves its original project and title.
+
+On macOS and Linux with `/usr/bin/script`, the plugin tries to name a new
+conversation in a private terminal before sending the first prompt. It runs
+`/rename` from the workspace. The title includes up to 56 characters of
+the focus, task prompt or review summary. Keep sensitive details out of
+those opening words. The plugin never accepts a workspace trust prompt.
+If the CLI cannot confirm a name, the audit can still run without one.
+Windows supports project selection without automatic naming.
+
 ## First review
 
 Enter `$antigravity:setup` in a new chat. If needed, approve or skip the offered CLI installation. Check the changes for secrets before
@@ -65,12 +86,25 @@ Antigravity. A working-tree review includes untracked text across the repository
 
 For direct integrations, see the [MCP tool reference](./MCP.md).
 
-Keep the original absolute `cwd` and the same optional `sessionId`. Use
-`--session-id ID` for a named session. Without a job ID, result selects the
-latest finished job and cancel requires exactly one active job. Keep the MCP
-connection open for anonymous or Windows jobs. Named sessions on macOS and
-Linux can reconnect until the worker exits after inactivity. Job history is
-in memory. Use fresh conversations for independent reviews.
+Use `--session-id ID` for a named session. Keep the same ID for follow-ups.
+Jobs are shared within a Git checkout. Outside Git, keep the original
+absolute directory. Without a job ID, result selects the latest finished
+job and cancel requires exactly one active job. Windows needs the original
+connection for running jobs. Named sessions on macOS and Linux can reconnect
+to a running worker in the same launch environment.
+
+The plugin saves finished jobs for named sessions under `antigravity-history`
+in your Codex profile. To retrieve them after a restart, use the same checkout,
+session ID, local account and CLI path. No separate prompt file is saved.
+Titles can include prompt excerpts and results can quote code. Saved jobs
+are not automatically deleted. Anonymous jobs stay in memory on the original
+connection. Antigravity has its own conversation history. Stop approval
+remains specific to the exact directory.
+
+Setup queries `agy models` and identifies whether the catalog is live or bundled.
+Use an exact model ID and a matching effort. A continuation inherits the last
+profile unless you explicitly select a new one. Use fresh conversations for
+independent reviews.
 
 ## Uninstall
 
