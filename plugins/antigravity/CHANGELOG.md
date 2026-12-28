@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- Set the Interrupt hook timeout to three seconds to prevent a Codex loading warning.
+
 ## 1.1.0
 
 - Replaced the single audit skill with eight namespaced chat skills.
