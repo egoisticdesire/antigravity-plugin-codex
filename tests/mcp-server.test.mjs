@@ -561,6 +561,35 @@ test("invalid routing flags never fall back to the latest job or a new conversat
   assert.equal((await call("status", { cwd })).total, 0);
 });
 
+test("gate is local, workspace specific, reversible and inert on nested stops", integration, async t => {
+  const home = makeTempDir();
+  const env = { CODEX_HOME: home, WRONG_MODEL: "bad" };
+  const { cwd, call } = client(t, env);
+  const stop = (override = {}) => {
+    const response = run("node", ["plugins/antigravity/scripts/stop-review-gate.mjs"], {
+      env: { ...process.env, ...env, HOME: home },
+      input: JSON.stringify({ hook_event_name: "Stop", cwd, stop_hook_active: false, last_assistant_message: "private", ...override })
+    });
+    assert.equal(response.status, 0, response.stderr);
+    assert.doesNotMatch(response.stdout, /private/);
+    return JSON.parse(response.stdout);
+  };
+  const toggle = reviewGate => call("setup", { cwd, reviewGate });
+  assert.equal((await toggle("status")).reviewGate, false);
+  assert.match(await call("setup", { reviewGate: "enable" }, true), /cwd/);
+  assert.equal((await toggle("enable")).reviewGate, true);
+  assert.equal((await toggle("enable")).reviewGate, true);
+  assert.equal((await call("status", { cwd })).reviewGate, true);
+  assert.deepEqual(stop(), {});
+  fs.writeFileSync(path.join(cwd, "new.txt"), "example");
+  assert.equal(stop().decision, "block");
+  assert.deepEqual(stop({ stop_hook_active: true }), {});
+  assert.deepEqual(stop({ agent_id: "sub" }), {});
+  assert.deepEqual(stop({ cwd: makeTempDir() }), {});
+  assert.equal((await toggle("disable")).reviewGate, false);
+  assert.deepEqual(stop(), {});
+});
+
 test("a named session survives an MCP reconnect without exposing jobs to another session", integration, async t => {
   const home = makeTempDir();
   const profile = { HOME: home, CODEX_HOME: home };
@@ -663,6 +692,85 @@ test("a cancelled named launch in a pending batch is not left running", integrat
   assert.deepEqual(final.jobs.map(item => item.status), ["cancelled", "cancelled"]);
 });
 
+test("trusted hooks review only an approved, unchanged snapshot in the matching turn", integration, async t => {
+  const home = makeTempDir();
+  const receipt = path.join(home, "receipt");
+  const verdictFile = path.join(home, "verdict");
+  const {cwd, bin, call} = client(t, {CODEX_HOME: home, RECEIPT:receipt, VERDICT_FILE:verdictFile, ANTIGRAVITY_SESSION_IDLE_MS:"5000"});
+  const file = path.join(cwd, "file");
+  const setup = (reviewGate, args = {}, failure = false) => call("setup", {cwd, reviewGate, ...args}, failure);
+  const hook = (turn, verdict = "", override = {}) => {
+    fs.writeFileSync(verdictFile, verdict);
+    const event = verdict ? "Stop" : "UserPromptSubmit";
+    const script = verdict ? "stop-review-gate" : "command-alias";
+    const result = run(process.execPath, ["plugins/antigravity/scripts/" + script + ".mjs"], {
+      env: {HOME:home, CODEX_HOME:home, RECEIPT:receipt, GATE_VERDICT:verdict,
+        PATH:[bin, path.dirname(process.execPath), path.dirname(fixtureGit), "/usr/bin", "/bin"].join(path.delimiter),
+        GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL},
+      input: JSON.stringify({hook_event_name:event, cwd, session_id:"one", turn_id:turn, stop_hook_active:false,
+        prompt:"private-hook-message", last_assistant_message:"private-hook-message", ...override})
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /private-hook-message/);
+    return JSON.parse(result.stdout);
+  };
+  await setup("enable");
+  fs.writeFileSync(file, "approved change");
+  const token = turn => hook(turn).hookSpecificOutput.additionalContext.match(/gateTurn=([a-f0-9]{64})/)[1];
+  const {input, snapshotDigest} = await setup("preview");
+  assert.match(input, /approved change/);
+  const approve = turn => setup("approve", { gateTurn: token(turn), snapshotDigest });
+  await setup("skip", {gateTurn: token("skip")});
+  assert.deepEqual(hook("skip", "ALLOW: ok"), {});
+  await approve("changed");
+  fs.appendFileSync(file, " new");
+  assert.match(hook("changed", "ALLOW: ok").reason, /changed/);
+  fs.writeFileSync(file, "approved change");
+  assert.match(await setup("approve", {gateTurn:token("pass"), snapshotDigest:"skip"}, true), /digest/);
+  await approve("pass");
+  assert.deepEqual(hook("pass", "ALLOW: ok", {session_id:"other"}), {});
+  assert.deepEqual(hook("pass", "ALLOW: ok", {stop_hook_active:true}), {});
+  assert.equal(fs.existsSync(receipt), false);
+  assert.match(hook("pass", "ALLOW: ok").systemMessage, /--session-id one/);
+  assert.deepEqual(hook("pass", "ALLOW: ok"), {});
+  await approve("fail");
+  const fullReply = "BLOCK: file:1 defect" + " detail".repeat(700);
+  const feedback = hook("fail", fullReply).reason;
+  assert.match(feedback, /truncated/);
+  assert.match(feedback, /file:1 defect/);
+  const session = {cwd, sessionId:"one"};
+  const history = await call("status", session);
+  assert.equal(history.total, 2);
+  assert.equal(history.jobs[0].kind, "stop_review");
+  assert.equal(history.jobs[0].conversationId, undefined);
+  assert.ok(feedback.includes("$antigravity:result " + history.jobs[0].jobId + " --session-id one"));
+  const latest = await call("result", session);
+  assert.equal(latest.response, fullReply);
+  assert.equal((await call("resume_candidate", session)).available, false);
+  assert.match(await call("task", {...session, conversationId:latest.conversationId}, true), /Unknown/);
+  assert.equal((await call("status", {...session,sessionId:"other"})).total, 0);
+  await approve("invalid");
+  assert.match(hook("invalid", "ALLOW: ok\nBLOCK: defect").reason, /Invalid/);
+  await approve("mixed");
+  assert.match(hook("mixed", "ALLOW: ok BLOCK: bad").reason, /Invalid/);
+  await approve("unicode");
+  assert.match(hook("unicode", "ALLOW: ok\u2028BLOCK: bad").reason, /Invalid/);
+  assert.deepEqual(hook("removed", "ALLOW: ok", {cwd:path.join(cwd,"missing")}), {});
+  assert.deepEqual(hook("missing", "ALLOW: ok", {cwd:undefined}), {});
+  await approve("interrupted");
+  assert.deepEqual(hook("interrupted", "ALLOW: ok", {hook_event_name:"Interrupt"}), {});
+  assert.deepEqual(hook("interrupted", "ALLOW: ok"), {});
+  await approve("disabled");
+  await setup("disable");
+  assert.deepEqual(fs.readdirSync(path.join(home, "antigravity-review-gates")), []);
+  await setup("enable");
+  assert.deepEqual(hook("disabled", "ALLOW: ok"), {});
+  assert.deepEqual(hook("setup-only", "ALLOW: ok"), {});
+  token("missing-decision");
+  assert.match(hook("missing-decision", "ALLOW: ok").reason, /No approved/);
+  assert.equal(fs.readFileSync(receipt, "utf8"), "received\n".repeat(5));
+});
+
 test("job status includes lifecycle, a safe summary and commands for that job", integration, async t => {
   const {cwd, call} = client(t);
   const launched = await call("task", {cwd, purpose:"consult", prompt:"private STALL"});
@@ -724,6 +832,26 @@ test("an excerpt review never displaces the Rescue candidate", integration, asyn
   assert.equal((await task({conversationId:excerpt.conversationId})).conversationId, excerpt.conversationId);
 });
 
+test("Stop reports only matching background activity without enabling the gate", integration, async t => {
+  const home = makeTempDir();
+  const {cwd, call} = client(t, {CODEX_HOME:home});
+  function stop(sessionId, active = false) {
+    const result = run(process.execPath, ["plugins/antigravity/scripts/stop-review-gate.mjs"], {
+      env: { CODEX_HOME:home, HOME:home },
+      input: JSON.stringify({hook_event_name:"Stop", stop_hook_active:active, cwd, session_id:sessionId})
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  const args = {cwd, sessionId:"session"};
+  const {jobId} = await call("task", {...args, prompt:"STALL"});
+  assert.deepEqual(stop("other"), {});
+  assert.ok(stop("session").systemMessage.includes(jobId));
+  assert.ok(stop("session", true).systemMessage.includes(jobId));
+  await call("cancel", {...args, jobId});
+  assert.deepEqual(stop("session"), {});
+});
+
 test("adversarial reviews reject prose and inconsistent verdicts but preserve raw diagnostics", integration, async t => {
   for (const reply of ["I cannot review", '{"verdict":"approve","summary":"ok","findings":[{}],"next_steps":[]}']) {
     const {cwd, call} = client(t, {FIXTURE_REPLY:reply});
@@ -748,4 +876,31 @@ test("a fresh background Rescue blocks implicit resume but leaves an idle explic
   assert.equal(next.conversationId, first.conversationId);
   await call("cancel", {...args, jobId:active.jobId});
   assert.equal((await call("resume_candidate", args)).available, true);
+});
+
+test("a replacement worker cannot spend a previous Stop approval", integration, async t => {
+  const home = makeTempDir();
+  const receipt = path.join(home, "receipt");
+  const {cwd, call} = client(t, {CODEX_HOME:home, RECEIPT:receipt, ANTIGRAVITY_SESSION_IDLE_MS:"400"});
+  const setup = (reviewGate, fields = {}) => call("setup", {cwd, reviewGate, ...fields});
+  const hook = (turn, event) => {
+    const script = event === "Stop" ? "stop-review-gate" : "command-alias";
+    const response = run(process.execPath, ["plugins/antigravity/scripts/" + script + ".mjs"], {
+      env:{CODEX_HOME:home, HOME:home},
+      input:JSON.stringify({cwd, prompt:"test", hook_event_name:event, stop_hook_active:false, session_id:"one", turn_id:turn})
+    });
+    return JSON.parse(response.stdout);
+  };
+  await setup("enable");
+  fs.writeFileSync(path.join(cwd,"file"), "change");
+  const {snapshotDigest} = await setup("preview");
+  for (const turn of ["unavailable", "replaced"]) {
+    const hint = hook(turn, "UserPromptSubmit").hookSpecificOutput.additionalContext;
+    await setup("approve", {gateTurn:hint.match(/gateTurn=([a-f0-9]{64})/)[1], snapshotDigest});
+    await new Promise(resolve => setTimeout(resolve, 850));
+    if (turn === "replaced") await call("status", {cwd, sessionId:"one"});
+    assert.equal(hook(turn, "Stop").decision, "block");
+    assert.deepEqual(hook(turn, "Stop"), {});
+    assert.equal(fs.existsSync(receipt), false);
+  }
 });
