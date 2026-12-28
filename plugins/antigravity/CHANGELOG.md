@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - Replaced the single audit skill with eight namespaced chat skills.
 - Added optional slash routing and a stop review bound to one approved snapshot.
