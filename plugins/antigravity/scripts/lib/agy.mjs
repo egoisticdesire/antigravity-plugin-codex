@@ -1,3 +1,4 @@
+import { prepareConversation } from "./conversations.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +18,7 @@ const settings = {
 };
 
 /** Start an isolated CLI process with per-session tool restrictions. */
-export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, structured = false, signal, onReady = () => {} }) {
+export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, thread = undefined, structured = false, signal, onReady = () => {} }) {
   signal.throwIfAborted();
   if (process.env.ANTIGRAVITY_AUDIT_ACTIVE) throw new Error("Nested delegation is disabled.");
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-audit-"));
@@ -31,13 +32,26 @@ export async function runAgy({ executable = cliPath(), prompt, profile, conversa
     if (profile.effort) args.push("--effort", profile.effort);
 
     if (structured) args.push("--json-schema", reviewSchema);
+    if (thread?.projectId) args.push("--project", thread.projectId);
+    let named = thread?.named;
+    if (thread && !conversationId) {
+      conversationId = await prepareConversation({
+        executable, cwd:thread.workspace, projectId:thread.projectId,
+        title:thread.title, settings:JSON.stringify(settings), signal
+      });
+      signal.throwIfAborted();
+      named = Boolean(conversationId);
+    }
     if (conversationId) args.push("--conversation", conversationId);
     const child = spawn(executable, args, {
       cwd, detached: process.platform !== "win32", windowsHide: true,
       env: { ...process.env, PWD: cwd, ANTIGRAVITY_AUDIT_ACTIVE: "1" },
       stdio: ["pipe", "pipe", "ignore"]
     });
-    return await exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady });
+    const response = await exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady });
+    if (thread) return { ...response, projectId:thread.projectId, taskTitle:thread.title,
+      conversationTitle:named ? thread.title : undefined, titleApplied:named };
+    return response;
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

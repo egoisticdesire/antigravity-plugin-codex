@@ -17,6 +17,44 @@ const id = flag("--conversation") ?? randomUUID();
 const emit = event => console.log(JSON.stringify(event).replaceAll("\u2028", "\\u2028"));
 assert.equal(process.env.ANTIGRAVITY_AUDIT_ACTIVE, "1");
 assert.equal(flag("--mode"), "plan");
+if (process.env.EXPECT_PROJECT && process.env.EXPECT_PROJECT !== flag("--project")) process.exit(15);
+if (!args.includes("--input-format")) {
+  assert.ok(process.stdin.isTTY);
+  assert.equal(process.stdout.columns,200);
+  process.stdin.setRawMode(true);
+  const log = process.env.TERMINAL_LOG;
+  const stub = process.env.FAKE_SESSION;
+  fs.appendFileSync(log, "opened\n");
+  if (process.env.EARLY_EXIT) process.exit(1);
+  if (process.env.TRUST_PROMPT) process.stdout.write("Do you trust this folder? enter Confirm");
+  else process.stdout.write("? for shortcuts");
+  let text = "";
+  for await (const chunk of process.stdin) {
+    if (chunk.includes(3)) {
+      process.stdout.write("Resume with -c (or command below):\n  agy --conversation=" + stub + "\n");
+      break;
+    }
+    if (chunk.includes(13)) {
+      fs.appendFileSync(log, text + "\n");
+      process.stdout.write("Conversation renamed to: " + text.slice("/rename ".length));
+    } else {
+      text += chunk.toString();
+      if (text.endsWith("\x1b[201~")) {
+        text = text.slice(6,-6);
+        if (process.env.SPLIT_ECHO) {
+          process.stdout.write(text.slice(0,-3));
+          await new Promise(resolve => setTimeout(resolve,20));
+          process.stdout.write(text.slice(-3) + (process.env.LATE_TRUST ? "\nDo you tr" : "\n\n p") + "\x1b[?25h");
+          if (process.env.LATE_TRUST) {
+            await new Promise(resolve => setTimeout(resolve,20));
+            process.stdout.write("ust this folder?");
+          }
+        } else process.stdout.write(text + "\x1b[?25h");
+      }
+    }
+  }
+  process.exit(0);
+}
 assert.ok(args.includes("--no-server") && args.includes("--disable-slash-commands"));
 assert.ok(!args.includes("--dangerously-skip-permissions"));
 const deny = JSON.parse(flag("--settings")).permissions.deny;

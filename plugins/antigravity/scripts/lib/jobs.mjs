@@ -1,3 +1,4 @@
+import { companionTitle, projectFor } from "./conversations.mjs";
 import { parseVerdict } from "./verdict.mjs";
 import { checkoutBoundary, directoryIdentity, verifyBoundary, verifyDirectory } from "./fs.mjs";
 import { fork } from "node:child_process";
@@ -183,8 +184,14 @@ export async function runTool(name, args, signal, expected = undefined, worker =
     jobId: randomUUID(), workspace:root, originalCwd:args.cwd, controller, profile, conversationId, status: "running",
     digest: digest(input), done: null, result: null, error: undefined
   };
+  const prior = previous?.result;
+  const thread = previous ? {
+    workspace:root.root, projectId:prior.projectId, title:prior.taskTitle, named:prior.titleApplied
+  } : {
+    workspace:root.root, projectId:projectFor(root.root), title:companionTitle(args.focus ?? args.prompt ?? summary)
+  };
   recordJob(job);
-  job.done = runAgy({ executable, prompt, profile, conversationId, structured:purpose === "adversarial", signal:controller.signal,
+  job.done = runAgy({ executable, prompt, profile, conversationId, thread, structured:purpose === "adversarial", signal:controller.signal,
     onReady: () => { job.phase = "awaiting-response"; } }).then(result => {
     job.result = result;
     if (purpose === "adversarial") job.result.review = parseVerdict(result.response);
@@ -255,7 +262,8 @@ export async function runStop(root, sessionId, turnId, signal) {
   const retrieval = process.platform === "win32" ? "" :
     " Full output: `$antigravity:result " + job.jobId + " --session-id " + job.sessionId + "`.";
   recordJob(job);
-  job.done = runAgy({executable, prompt, profile:{}, conversationId:null, signal:controller.signal, onReady: () => {
+  const thread = {workspace:root.root, projectId:projectFor(root.root), title:companionTitle(job.summary)};
+  job.done = runAgy({executable, prompt, thread, profile:{}, conversationId:null, signal:controller.signal, onReady: () => {
     decision.verify();
     job.phase = "awaiting-response";
   }}).then(async result => {

@@ -905,6 +905,38 @@ test("a replacement worker cannot spend a previous Stop approval", integration, 
   }
 });
 
+const hasTerminal = ["darwin","linux"].includes(process.platform) && fs.existsSync("/usr/bin/script");
+const terminalIntegration = {...integration,skip:!hasTerminal};
+
+for (const trusted of [true,false]) {
+  test("MCP preserves the selected project and " + (trusted ? "names a fresh conversation once" : "does not accept CLI trust"), integration, async t => {
+    const log = path.join(makeTempDir(),"terminal");
+    const id = "628547d5-f48c-4466-ae27-24a481b93822";
+    const {bin,cwd,call} = client(t, {TERMINAL_LOG:log, FAKE_SESSION:id, EXPECT_PROJECT:"fixture", TRUST_PROMPT:trusted ? "" : "1"});
+    const directory = path.join(bin,".gemini","config","projects");
+    fs.mkdirSync(directory,{recursive:true});
+    fs.mkdirSync(path.join(bin,".gemini","antigravity-cli"));
+    const folderUri = (await import("node:url")).pathToFileURL(cwd).href;
+    fs.writeFileSync(path.join(directory,"fixture.json"),JSON.stringify({id:"fixture",projectResources:{resources:[{folderUri}]}}));
+    const args = {cwd,background:false,purpose:"consult"};
+    const first = await call("task",{...args,prompt:"Check\npermissions"});
+    assert.equal(first.status,"completed",JSON.stringify(first));
+    assert.equal(first.projectId,"fixture");
+    assert.equal(first.titleApplied,trusted && hasTerminal);
+    assert.equal(first.taskTitle,"Antigravity Companion Task: Check permissions");
+    if (trusted && hasTerminal) {
+      assert.equal(first.conversationId,id);
+      assert.equal(first.conversationTitle,"Antigravity Companion Task: Check permissions");
+    } else assert.notEqual(first.conversationId,id);
+    const second = await call("task",{...args,resume:true,prompt:"Continue"});
+    assert.equal(second.conversationId,first.conversationId);
+    assert.equal(second.conversationTitle,first.conversationTitle);
+    if (hasTerminal) {
+      assert.equal(fs.readFileSync(log,"utf8"),trusted ? "opened\n/rename " + first.conversationTitle + "\n" : "opened\n");
+    } else assert.equal(fs.existsSync(log),false);
+  });
+}
+
 test("model discovery accepts a new exact ID, validates efforts and preserves defaults", integration, async t => {
   const {call,cwd} = client(t,{FAKE_CATALOG:"Fetching available models...\nfuture-2-max\tFuture (Max)\nfuture-auto\tAutomatic"});
   const setup = await call("setup");
@@ -933,4 +965,26 @@ test("adversarial review validates final structured output even with concatenate
   const bad = client(t,{FIXTURE_REPLY:json,NATIVE_RESULT:JSON.stringify({...valid,verdict:"needs-attention"})});
   const failed = await bad.call("task",{cwd:bad.cwd,purpose:"adversarial",prompt:"check",background:false},true);
   assert.match(failed,/Invalid adversarial/);
+});
+
+test("a split title quoting a trust prompt cannot mask a real prompt", terminalIntegration, async t => {
+  for (const late of [false,true]) {
+    const log = path.join(makeTempDir(),"terminal");
+    const id = "628547d5-f48c-4466-ae27-24a481b93822";
+    const {bin,cwd,call} = client(t,{TERMINAL_LOG:log,FAKE_SESSION:id,SPLIT_ECHO:"1",LATE_TRUST:late ? "1" : ""});
+    fs.mkdirSync(path.join(bin,".gemini","antigravity-cli"),{recursive:true});
+    const task = await call("task",{cwd,background:false,prompt:"Check why Do you trust requires permission here"});
+    assert.equal(task.titleApplied,!late);
+    assert.equal(fs.readFileSync(log,"utf8"),late ? "opened\n" : "opened\n/rename " + task.taskTitle + "\n");
+  }
+});
+
+test("an early naming exit falls back without waiting for the terminal deadline", terminalIntegration, async t => {
+  const log = path.join(makeTempDir(),"terminal");
+  const {bin,cwd,call} = client(t,{TERMINAL_LOG:log,EARLY_EXIT:"1"});
+  fs.mkdirSync(path.join(bin,".gemini","antigravity-cli"),{recursive:true});
+  const task = await call("task",{cwd,background:false,prompt:"Check"});
+  assert.equal(task.status,"completed");
+  assert.equal(task.titleApplied,false);
+  assert.equal(fs.readFileSync(log,"utf8"),"opened\n");
 });
