@@ -10,7 +10,7 @@ const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : null;
 const model = flag("--model");
 const effort = flag("--effort");
 const id = flag("--conversation") ?? randomUUID();
-const emit = event => console.log(JSON.stringify(event));
+const emit = event => console.log(JSON.stringify(event).replaceAll("\u2028", "\\u2028"));
 assert.equal(process.env.ANTIGRAVITY_AUDIT_ACTIVE, "1");
 assert.equal(flag("--mode"), "plan");
 assert.ok(args.includes("--no-server") && args.includes("--disable-slash-commands"));
@@ -26,6 +26,12 @@ emit({event:"init",conversation_id:id,init:{
 }});
 for await (const line of createInterface({input:process.stdin})) {
   const input = JSON.parse(line).message.content;
+  if (process.env.VERDICT_FILE) process.env.GATE_VERDICT = fs.readFileSync(process.env.VERDICT_FILE, "utf8");
+  if (process.env.GATE_VERDICT) {
+    assert.match(input, /Independent read-only stop review/);
+    assert.doesNotMatch(input, /private-hook-message/);
+    assert.match(input, /approved change/);
+  }
   if (process.env.RECEIPT) fs.appendFileSync(process.env.RECEIPT, "received\n");
   if (input.includes("KEEP_PIPE")) {
     spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], {stdio:["ignore", "inherit", "ignore"]}).unref();
@@ -34,6 +40,9 @@ for await (const line of createInterface({input:process.stdin})) {
   if (input.includes("STALL")) await new Promise(resolve => setTimeout(resolve, 60_000));
   if (input.includes("TOOL_CALL")) emit({event:"step_update",step_update:{step_type:"tool"}});
   if (input.includes("BAD_JSON")) console.log("{");
-  emit({event:"result",result:{status:"SUCCESS",response:input,conversation_id:id}});
+  const response = process.env.GATE_VERDICT || process.env.FIXTURE_REPLY ||
+    (input.includes("Adversarial review. Challenge assumptions") ?
+      JSON.stringify({verdict:"approve", summary:input, findings:[], next_steps:[]}) : input);
+  emit({event:"result",result:{status:"SUCCESS",response,conversation_id:id}});
   if (input.includes("EXIT_ERROR")) process.exitCode = 1;
 }

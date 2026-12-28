@@ -9,15 +9,17 @@ import { initGitRepo, makeTempDir, run, runGitSetup, writeExecutable } from "./h
 
 const fixtureGit = resolveTrustedCommand("git");
 
-function client(t, env = {}) {
+function client(t, env = {}, existingBin = undefined) {
   assert.ok(fixtureGit, "Git is required for MCP tests.");
   const cwd = makeTempDir();
-  const bin = makeTempDir();
+  const bin = existingBin ?? makeTempDir();
   initGitRepo(cwd);
-  fs.writeFileSync(path.join(bin, "package.json"), JSON.stringify({type:"module"}));
-  writeExecutable(path.join(bin, "agy"), fs.readFileSync(new URL("./fake-agy.mjs", import.meta.url)));
+  if (!existingBin) {
+    fs.writeFileSync(path.join(bin, "package.json"), JSON.stringify({type:"module"}));
+    writeExecutable(path.join(bin, "agy"), fs.readFileSync(new URL("./fake-agy.mjs", import.meta.url)));
+  }
   const fixtureEnv = {
-    HOME:bin, ...env, FIXTURE_GIT:fixtureGit,
+    HOME:bin, ANTIGRAVITY_SESSION_IDLE_MS:"1000", ...env, FIXTURE_GIT:fixtureGit,
     PATH:[bin, env.PATH, path.dirname(fixtureGit), path.dirname(process.execPath), "/usr/bin", "/bin"].filter(Boolean).join(path.delimiter),
     GIT_ATTR_NOSYSTEM:"1", XDG_CONFIG_HOME:bin, GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:process.env.GIT_CONFIG_GLOBAL
   };
@@ -51,13 +53,15 @@ function client(t, env = {}) {
     assert.equal(Boolean(result.isError), failed, JSON.stringify(result));
     return failed ? result.content[0].text : JSON.parse(result.content[0].text);
   }
-  return {cwd, request, call, child};
+  return {cwd, request, call, child, closed, bin};
 }
 
 const integration = { skip: process.platform === "win32", timeout: 15_000 };
 test("MCP checks the profile before submitting data and rejects unsupported pairs", integration, async t => {
   const {request, call, cwd} = client(t);
-  assert.equal((await request("tools/list", {})).tools.length, 7);
+  assert.deepEqual((await request("tools/list", {})).tools.map(tool => tool.name).sort(),
+    ["adversarial_review", "cancel", "result", "resume_candidate", "review", "setup", "status", "task"]
+      .map(name => "antigravity_" + name));
   const {profiles, profile} = await call("setup");
   assert.equal(profiles.length, 23);
   assert.deepEqual(profile, {model:null, effort:null});
@@ -80,12 +84,18 @@ test("working tree, branch, and explicit follow-up stay scoped to the selected w
   fs.writeFileSync(path.join(cwd,"new.js"),"untracked text");
   const job = await call("review",{cwd});
   const result = await call("result",{cwd,jobId:job.jobId});
+  assert.match(result.summary, /staged.*unstaged.*untracked/);
   assert.match(result.response,/\+local/);
   assert.match(result.response,/untracked text/);
   const branch = await call("adversarial_review",{cwd,base:"HEAD~1",background:false});
   assert.match(branch.response,/\+committed/);
   assert.doesNotMatch(branch.response,/\+local|untracked text/);
   assert.notEqual(result.conversationId,branch.conversationId);
+  const history = await call("status", {cwd, all:true});
+  assert.deepEqual(history.jobs.map(job => job.conversationId), [branch.conversationId, result.conversationId]);
+  const detail = await call("status", {cwd, jobId:result.jobId});
+  assert.equal(detail.conversationId, result.conversationId);
+  assert.equal(detail.response, undefined);
   const follow = {prompt:"explain",conversationId:result.conversationId,background:false};
   assert.equal((await call("task",{cwd,...follow})).conversationId,result.conversationId);
   assert.match(await call("task",{cwd:path.dirname(cwd),...follow},true),/Unknown conversation/);
@@ -403,18 +413,20 @@ for (const [change, action] of [
   });
 }
 
-test("job lookup survives a directory replaced with a file but rejects another workspace", integration, async t => {
+for (const sessionId of [undefined, "named"]) {
+test("job lookup survives a directory replaced with a file but rejects another workspace " + (sessionId ?? "anonymous"), integration, async t => {
   const {cwd,call} = client(t);
   const child = path.join(cwd,"child");
   fs.mkdirSync(child);
-  const {jobId} = await call("task",{cwd:child,prompt:"STALL"});
+  const {jobId} = await call("task",{cwd:child,sessionId,prompt:"STALL"});
   fs.renameSync(child, child + "-saved");
   fs.symlinkSync(cwd,child);
-  assert.match(await call("status",{cwd:child,jobId},true),/Unknown job/);
+  assert.match(await call("status",{cwd:child,sessionId,jobId},true),/Unknown job/);
   fs.unlinkSync(child);
   fs.writeFileSync(child,"replacement");
-  assert.equal((await call("cancel",{cwd:child,jobId})).status,"cancelled");
+  assert.equal((await call("cancel",{cwd:child,sessionId,jobId})).status,"cancelled");
 });
+}
 
 test("replacing the root during status cannot switch repositories with identical paths", integration, async t => {
   const bin = makeTempDir();
@@ -425,6 +437,24 @@ test("replacing the root during status cannot switch repositories with identical
   const {cwd,call} = client(t,{PATH:bin,OTHER:other});
   fs.writeFileSync(path.join(cwd,"note.txt"),"first");
   assert.match(await call("review",{cwd},true),/directory changed/);
+});
+
+test("named reviews pin the checkout before worker startup", integration, async t => {
+  const {cwd, request, bin} = client(t);
+  const inner = path.join(cwd, "inner");
+  fs.mkdirSync(inner);
+  initGitRepo(inner);
+  fs.writeFileSync(path.join(cwd, ".git", "info", "exclude"), "inner/\n");
+  fs.writeFileSync(path.join(cwd, "outer"), "unrelated change");
+  fs.writeFileSync(path.join(inner, "file"), "inner change");
+  const launch = request("tools/call", {
+    name: "antigravity_review", arguments: {cwd:inner, sessionId:"pin", background:false}
+  });
+  await request("ping", {});
+  fs.renameSync(path.join(inner, ".git"), path.join(bin, "saved"));
+  const result = await launch;
+  assert.match(result.content[0].text, /Git checkout boundary changed/);
+  assert.equal(result.isError, true);
 });
 
 for (const phase of ["before", "after"]) {
@@ -443,3 +473,279 @@ test("loss of a nested Git directory " + phase + " discovery cannot redirect rev
   assert.match(await call("review",{cwd:inner},true), /Git|git|ENOENT/);
 });
 }
+
+test("status isolates host sessions, long polls, and cancels only an unambiguous job", integration, async t => {
+  const { cwd, call } = client(t);
+  const a = { cwd, sessionId: "A" };
+  const b = { cwd, sessionId: "B" };
+  const first = await call("task", { ...a, prompt: "STALL" });
+  const second = await call("task", { ...a, prompt: "STALL" });
+  const third = await call("task", { ...b, prompt: "STALL" });
+  const list = await call("status", { ...a, wait: true, timeoutMs: 5 });
+  assert.equal(list.active, 2);
+  assert.deepEqual(list.jobs.map(job => job.jobId), [second.jobId, first.jobId]);
+  assert.equal((await call("status", { cwd })).total, 0);
+  assert.match(await call("cancel", a, true), /Multiple/);
+  assert.match(await call("cancel", { ...a, jobId: third.jobId }, true), /Unknown/);
+  assert.match(await call("result", a, true), /No finished/);
+  assert.equal((await call("result", { ...a, jobId: first.jobId, timeoutMs: 0 })).status, "running");
+  assert.equal((await call("cancel", b)).jobId, third.jobId);
+  assert.equal((await call("cancel", { ...a, jobId: second.jobId })).status, "cancelled");
+  assert.equal((await call("cancel", a)).jobId, first.jobId);
+  assert.match(await call("cancel", a, true), /No active/);
+  assert.equal(JSON.parse(await call("result", a, true)).jobId, first.jobId);
+});
+
+test("status and result select by completion order, retain errors and omit reply bodies from lists", integration, async t => {
+  const { cwd, call } = client(t);
+  const pending = await call("task", { cwd, prompt: "STALL" });
+  const done = await call("task", { cwd, prompt: "payload", purpose: "consult" });
+  const finished = await call("status", { cwd, jobId: done.jobId, wait: true });
+  assert.equal(finished.status, "completed");
+  assert.ok(finished.startedAt && finished.finishedAt);
+  assert.equal((await call("result", { cwd })).jobId, done.jobId);
+  const summary = await call("status", { cwd, all: true });
+  assert.equal(summary.total, 2);
+  assert.doesNotMatch(JSON.stringify(summary), /payload/);
+  await call("cancel", { cwd, jobId: pending.jobId });
+  assert.equal(JSON.parse(await call("result", { cwd }, true)).jobId, pending.jobId);
+  const last = await call("task", { cwd, prompt: "EXIT_ERROR" });
+  assert.equal((await call("status", { cwd, wait: true })).active, 0);
+  assert.equal(JSON.parse(await call("result", { cwd }, true)).jobId, last.jobId);
+});
+
+test("rescue, proposed patches and handoffs have distinct instructions and controlled follow-ups", integration, async t => {
+  const { cwd, call } = client(t);
+  const base = { cwd, sessionId: "host", background: false };
+  const invoke = options => call("task", { ...base, ...options });
+  const consult = await invoke({ purpose: "consult", prompt: "explain", model: "gemini-4-neon-low", effort: "low" });
+  assert.match(consult.response, /Answer the supplied question/);
+  assert.doesNotMatch(consult.response, /No findings/);
+  const patch = await invoke({ purpose: "patch", prompt: "fix", resume: true });
+  assert.match(patch.response, /unified diff/);
+  assert.equal(patch.conversationId, consult.conversationId);
+  assert.equal(patch.effort, "low");
+  const handoff = await invoke({ purpose: "transfer", prompt: "goal and decisions" });
+  assert.notEqual(handoff.conversationId, patch.conversationId);
+  assert.match(handoff.response, /Receive this handoff/);
+  assert.deepEqual(await call("resume_candidate", { cwd }), { available: false });
+  const status = await call("status", { cwd, sessionId: "host" });
+  assert.deepEqual(await call("resume_candidate", { cwd, sessionId: "host" }),
+    { available: true, ...status.resumeCandidate });
+  assert.equal(status.resumeCandidate.conversationId, handoff.conversationId);
+  assert.equal((await call("status", { cwd })).resumeCandidate, null);
+  const follow = await invoke({ resume: true, prompt: "continue" });
+  assert.equal(follow.conversationId, handoff.conversationId);
+  assert.match(follow.response, /Answer the supplied question/);
+  assert.match(await call("task", { cwd, prompt: "hello", conversationId: follow.conversationId }, true), /Unknown/);
+  assert.match(await call("task", { ...base, prompt: "hello", resume: true, purpose: "transfer" }, true), /fresh/);
+  assert.match(await call("task", { ...base, prompt: "hello", resume: true, conversationId: consult.conversationId }, true), /Choose/);
+  const busy = await call("task", { ...base, prompt: "STALL", resume: true, background: true });
+  assert.equal((await call("resume_candidate", { cwd, sessionId: "host" })).busy, true);
+  assert.match(await call("task", { ...base, prompt: "again", resume: true }, true), /busy/);
+  await call("cancel", { cwd, sessionId: "host", jobId: busy.jobId });
+});
+
+test("invalid routing flags never fall back to the latest job or a new conversation", integration, async t => {
+  const { cwd, call } = client(t);
+  for (const timeoutMs of [-1, 1.5, 120001, "10"]) {
+    assert.match(await call("status", { cwd, wait: true, timeoutMs }, true), /integer/);
+  }
+  assert.match(await call("status", { cwd, timeoutMs: 10 }, true), /wait/);
+  assert.match(await call("status", { cwd, all: true, jobId: "abc" }, true), /Choose/);
+  assert.match(await call("cancel", { cwd, jobId: "  " }, true), /blank/);
+  assert.match(await call("result", { cwd: "." }, true), /absolute/);
+  assert.match(await call("task", { cwd, prompt: "test", resume: true }, true), /Unknown/);
+  assert.match(await call("task", { cwd, prompt: "test", conversationId: "" }, true), /blank/);
+  assert.match(await call("task", { cwd, prompt: "test", purpose: "execute" }, true), /one of/);
+  assert.equal((await call("status", { cwd })).total, 0);
+});
+
+test("a named session survives an MCP reconnect without exposing jobs to another session", integration, async t => {
+  const home = makeTempDir();
+  const profile = { HOME: home, CODEX_HOME: home };
+  const first = client(t, profile);
+  const context = { cwd: first.cwd, sessionId: "stable-chat" };
+  const done = await first.call("task", { ...context, purpose: "consult", prompt: "first", background: false });
+  const active = await first.call("task", { ...context, prompt: "STALL" });
+  first.child.stdin.end();
+  await first.closed;
+  const next = client(t, profile, first.bin);
+  assert.equal((await next.call("status", { ...context, sessionId: "other" })).total, 0);
+  assert.equal((await next.call("status", context)).active, 1);
+  assert.equal((await next.call("result", context)).conversationId, done.conversationId);
+  const follow = await next.call("task", { ...context, resume: true, prompt: "follow", background: false });
+  assert.equal(follow.conversationId, done.conversationId);
+  assert.equal((await next.call("cancel", context)).jobId, active.jobId);
+  assert.deepEqual(fs.readdirSync(home), []);
+});
+
+test("concurrent first connections share a worker and a bounded history", integration, async t => {
+  const home = makeTempDir();
+  const one = client(t, { HOME: home });
+  const two = client(t, { HOME: home }, one.bin);
+  const args = { cwd: one.cwd, sessionId: "race" };
+  const launches = await Promise.all([one, two].map(c => c.call("task", { ...args, prompt: "STALL" })));
+  for (const c of [one, two]) assert.equal((await c.call("status", args)).active, 2);
+  for (const item of launches) await one.call("cancel", { ...args, jobId: item.jobId });
+  for (let i = 0; i < 9; i++) await two.call("task", { ...args, prompt: "task " + i, background: false });
+  assert.equal((await one.call("status", args)).jobs.length, 10);
+  assert.equal((await two.call("status", { ...args, all: true })).jobs.length, 11);
+});
+
+test("cancelled named result polls leave the original job running", integration, async t => {
+  const { cwd, child, call, request } = client(t);
+  const args = { cwd, sessionId: "poll" };
+  const { jobId } = await call("task", { ...args, prompt: "STALL" });
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: "poll", method: "tools/call",
+    params: { name: "antigravity_result", arguments: { ...args, jobId } } }) + "\n");
+  await request("ping", {});
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "poll" } }) + "\n");
+  assert.equal((await call("status", { ...args, jobId })).status, "running");
+  assert.equal((await call("cancel", args)).status, "cancelled");
+});
+
+test("a status wait uses the initial deadline set and reports current membership", integration, async t => {
+  const { cwd, call, request } = client(t);
+  const first = await call("task", { cwd, prompt: "STALL" });
+  const poll = call("status", { cwd, wait: true });
+  await request("ping", {});
+  const next = await call("task", { cwd, prompt: "STALL" });
+  const done = await call("task", { cwd, purpose: "consult", prompt: "finished", background: false });
+  await call("cancel", { cwd, jobId: first.jobId });
+  const snapshot = await poll;
+  assert.equal(snapshot.active, 1);
+  assert.equal(snapshot.jobs[0].jobId, next.jobId);
+  assert.equal(snapshot.total, 3);
+  assert.equal(snapshot.resumeCandidate.jobId, done.jobId);
+  await call("cancel", { cwd, jobId: next.jobId });
+});
+
+test("named sessions never route through a different client CLI", integration, async t => {
+  const home = makeTempDir();
+  const first = client(t, { HOME: home });
+  const second = client(t, { HOME: home });
+  const context = { cwd: first.cwd, sessionId: "same" };
+  await first.call("status", context);
+  // Select different binaries without changing any environment value except PATH.
+  for (const instance of [first, second]) {
+    const executable = path.join(instance.bin, "agy");
+    writeExecutable(executable, "#!/usr/bin/env node\nprocess.env.FIXTURE_REPLY = " + JSON.stringify(instance.bin) + ";\n" +
+      fs.readFileSync(executable, "utf8").replace(/^#!.*\n/, ""));
+  }
+  const reply = await second.call("task", { ...context, prompt: "hello", background: false });
+  assert.equal(reply.response, second.bin);
+  assert.equal((await first.call("status", context)).total, 0);
+});
+
+test("a cancelled named launch in a pending batch is not left running", integration, async t => {
+  const { cwd, call, child } = client(t);
+  const link = path.join(cwd, "alias");
+  fs.symlinkSync(cwd, link);
+  const context = { cwd: link, sessionId: "queued" };
+  await call("status", context);
+  const launch = {jsonrpc:"2.0",id:"launch",method:"tools/call",params:{name:"antigravity_task",arguments:{...context,prompt:"STALL"}}};
+  const slow = {...launch,id:"slow",params:{name:"antigravity_task",arguments:{...context,prompt:"STALL",background:false}}};
+  child.stdin.write(JSON.stringify([launch,slow]) + "\n");
+  const deadline = Date.now() + 3000;
+  while ((await call("status", context)).active !== 2) {
+    assert.ok(Date.now() < deadline);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  fs.unlinkSync(link);
+  fs.symlinkSync(makeTempDir(), link);
+  context.cwd = cwd;
+  for (const requestId of ["launch", "slow"]) {
+    child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId}})+"\n");
+  }
+  const final = await call("status", { ...context, wait: true, timeoutMs: 3000 });
+  assert.equal(final.active, 0);
+  assert.deepEqual(final.jobs.map(item => item.status), ["cancelled", "cancelled"]);
+});
+
+test("job status includes lifecycle, a safe summary and commands for that job", integration, async t => {
+  const {cwd, call} = client(t);
+  const launched = await call("task", {cwd, purpose:"consult", prompt:"private STALL"});
+  const {jobId} = launched;
+  assert.equal(launched.phase, "starting");
+  const deadline = Date.now() + 5000;
+  let running;
+  do {
+    running = await call("status", {cwd, jobId, wait:true, timeoutMs:100});
+  } while (running.phase === "starting" && Date.now() < deadline);
+  assert.equal(running.phase, "awaiting-response");
+  assert.equal(running.summary, "Read-only consultation");
+  assert.equal(running.cwd, cwd);
+  const location = /^[a-zA-Z0-9_./:-]+$/.test(cwd) ? " --cwd " + cwd : "";
+  assert.ok(running.followUps.includes("$antigravity:cancel " + jobId + location));
+  assert.doesNotMatch(JSON.stringify(running), /private STALL/);
+  await call("cancel", {cwd, jobId});
+  const {jobs} = await call("status", {cwd});
+  assert.equal(jobs[0].phase, "cancelled");
+  assert.deepEqual(jobs[0].followUps, ["$antigravity:result " + jobId + location]);
+});
+
+test("manual previews pin auto selection and reject changed material before sending", integration, async t => {
+  const receipt = path.join(makeTempDir(), "receipt");
+  const { cwd, call } = client(t, { RECEIPT: receipt });
+  runGitSetup(["commit", "--allow-empty", "-m", "base"], cwd);
+  runGitSetup(["checkout", "-b", "feature"], cwd);
+  fs.writeFileSync(path.join(cwd, "feature"), "safe");
+  runGitSetup(["add", "."], cwd);
+  runGitSetup(["commit", "-m", "feature"], cwd);
+  const args = {cwd, scope:"auto", sessionId:"release"};
+  const {scope, base, snapshotDigest} = await call("review", {...args, preview:true});
+  assert.equal(scope, "branch");
+  fs.writeFileSync(path.join(cwd, "private"), "unrelated");
+  assert.match(await call("review", {...args, snapshotDigest}, true), /changed/);
+  const preview = await call("adversarial_review", {...args, preview:true});
+  assert.equal(preview.scope, "working-tree");
+  assert.equal(preview.fileCount, 1);
+  assert.equal(preview.previewBytes, Buffer.byteLength(preview.input));
+  fs.appendFileSync(path.join(cwd, "private"), "changed");
+  assert.match(await call("adversarial_review", {...args, snapshotDigest:preview.snapshotDigest}, true), /changed/);
+  assert.equal(fs.existsSync(receipt), false);
+  const done = await call("review", {...args, scope, base, snapshotDigest, background:false});
+  assert.doesNotMatch(done.response, /unrelated/);
+  assert.ok(done.followUps[0].endsWith("--session-id release"));
+});
+
+test("an excerpt review never displaces the Rescue candidate", integration, async t => {
+  const {cwd, call} = client(t);
+  const task = opts => call("task", {cwd, background:false, prompt:"example", ...opts});
+  const consult = await task({purpose:"consult"});
+  const excerpt = await task({purpose:"review"});
+  await task({});
+  assert.equal((await call("resume_candidate", {cwd})).conversationId, consult.conversationId);
+  const next = await call("task", {cwd, resume:true, background:false});
+  assert.match(next.response, /next unresolved step/);
+  assert.match(await call("task", {cwd}, true), /prompt/);
+  assert.equal((await task({resume:true})).conversationId, consult.conversationId);
+  assert.equal((await task({conversationId:excerpt.conversationId})).conversationId, excerpt.conversationId);
+});
+
+test("adversarial reviews reject prose and inconsistent verdicts but preserve raw diagnostics", integration, async t => {
+  for (const reply of ["I cannot review", '{"verdict":"approve","summary":"ok","findings":[{}],"next_steps":[]}']) {
+    const {cwd, call} = client(t, {FIXTURE_REPLY:reply});
+    fs.writeFileSync(path.join(cwd, "note"), "example");
+    const failed = JSON.parse(await call("adversarial_review", {cwd, background:false}, true));
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error, /Invalid adversarial/);
+    assert.equal(failed.response, reply);
+    assert.equal((await call("resume_candidate", {cwd})).available, false);
+  }
+});
+
+test("a fresh background Rescue blocks implicit resume but leaves an idle explicit ID usable", integration, async t => {
+  const {cwd, call} = client(t);
+  const args = {cwd, sessionId:"scope"};
+  const first = await call("task", {...args, prompt:"first", purpose:"consult", background:false});
+  const active = await call("task", {...args, prompt:"STALL", purpose:"consult"});
+  assert.deepEqual(await call("resume_candidate", args), {available:false, busy:true, jobId:active.jobId});
+  assert.match(await call("task", {...args, resume:true}, true), /busy/);
+  assert.deepEqual(await call("resume_candidate", {...args, sessionId:"other"}), {available:false});
+  const next = await call("task", {...args, conversationId:first.conversationId, background:false});
+  assert.equal(next.conversationId, first.conversationId);
+  await call("cancel", {...args, jobId:active.jobId});
+  assert.equal((await call("resume_candidate", args)).available, true);
+});

@@ -3,7 +3,9 @@
 
 import fs from "node:fs";
 import process from "node:process";
-import { definitions as TOOL_DEFINITIONS, runTool, stopJobs } from "./lib/jobs.mjs";
+import { stopJobs } from "./lib/jobs.mjs";
+import { definitions as TOOL_DEFINITIONS, validateToolArguments } from "./lib/requests.mjs";
+import { dispatch } from "./lib/session.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../.codex-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
@@ -37,54 +39,6 @@ function sendError(id, code, message, data = undefined) {
 /** Logs diagnostic messages to stderr without interfering with stdout JSON-RPC framing. */
 function logDiagnostic(message) {
   process.stderr.write(`[antigravity-mcp] ${message}\n`);
-}
-
-/** Validates tool call arguments against the tool's JSON Schema before execution. */
-function validateToolArguments(tool, rawArgs) {
-  const args = rawArgs === undefined ? {} : rawArgs;
-  if (!args || typeof args !== "object" || Array.isArray(args)) {
-    throw new Error(`Arguments for tool "${tool.name}" must be a JSON object.`);
-  }
-
-  const schema = tool.inputSchema;
-  const allowedProps = schema.properties ?? {};
-  if (schema.additionalProperties === false) {
-    for (const key of Object.keys(args)) {
-      if (!Object.prototype.hasOwnProperty.call(allowedProps, key)) {
-        throw new Error(`Unknown argument "${key}" for tool "${tool.name}".`);
-      }
-    }
-  }
-
-  for (const requiredKey of schema.required ?? []) {
-    const val = args[requiredKey];
-    if (val === undefined || val === null || (allowedProps[requiredKey]?.type === "string" && String(val).trim() === "")) {
-      throw new Error(`Missing required argument "${requiredKey}" for tool "${tool.name}".`);
-    }
-  }
-
-  for (const [key, propSchema] of Object.entries(allowedProps)) {
-    const value = args[key];
-    if (value === undefined) {
-      continue;
-    }
-    if (propSchema.type === "string" && typeof value !== "string") {
-      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a string.`);
-    }
-    if (propSchema.type === "boolean" && typeof value !== "boolean") {
-      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a boolean.`);
-    }
-    if (propSchema.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
-      throw new Error(`Argument "${key}" for tool "${tool.name}" must be a finite number.`);
-    }
-    if (propSchema.enum && !propSchema.enum.includes(value)) {
-      throw new Error(
-        `Argument "${key}" for tool "${tool.name}" must be one of: ${propSchema.enum.join(", ")}.`
-      );
-    }
-  }
-
-  return args;
 }
 
 /** Creates a progress reporter with periodic heartbeats for long-running MCP tool calls. */
@@ -160,7 +114,7 @@ function startServer() {
   async function executeTool(name, args, token, state) {
     const progress = createMcpProgressSession(token);
     try {
-      const value = await runTool(name, args, state.controller.signal);
+      const value = await dispatch(name, args, state.controller.signal);
       return {
         content: [{ type: "text", text: JSON.stringify(value) }],
         isError: ["failed", "cancelled"].includes(value.status) && name !== "antigravity_cancel"
