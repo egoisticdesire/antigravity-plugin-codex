@@ -50,6 +50,16 @@ test("aliases ignore incidental mentions, lookalikes, nested agents and other ho
   assert.deepEqual(submit("/antigravity:review", { hook_event_name: "Stop" }), {});
 });
 
+test("Interrupt handlers stay within the Codex timeout limit", () => {
+  const maxInterruptSeconds = 3;
+  for (const group of hooks.Interrupt) {
+    for (const handler of group.hooks) {
+      assert.ok(handler.timeout > 0 && handler.timeout <= maxInterruptSeconds,
+        `Interrupt timeout of ${handler.timeout}s exceeds the supported range`);
+    }
+  }
+});
+
 test("bundled hook commands resolve from the installed plugin root", { skip: process.platform === "win32" }, () => {
   for (const [event, groups] of Object.entries(hooks)) {
     const handler = groups[0].hooks[0];
