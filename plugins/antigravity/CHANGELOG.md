@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Discover model profiles with `agy models` and keep CLI defaults unless explicitly overridden.
+- Validate structured adversarial reviews against the expected verdict format.
+- Match local Antigravity projects and request CLI conversation titles on macOS and Linux.
+- Save finished jobs for named sessions in the Codex profile and coordinate concurrent follow-ups.
+- Check workspace and CLI identity during job lookup and before submitting approved Stop reviews.
+- Distinguish exhausted quota from the plugin timeout and report CLI reset intervals.
+
 ## 1.1.1
 
 - Set the Interrupt hook timeout to three seconds to prevent a Codex loading warning.
