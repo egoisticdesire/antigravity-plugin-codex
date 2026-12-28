@@ -8,7 +8,8 @@ import os from "node:os";
 import { reviewGate, prepareGate, digest, gateTurn, takeDecision } from "./gate.mjs";
 import { buildPrompt } from "./requests.mjs";
 import { activeJobs, activeTask, candidateInfo, inspect, resumeCandidate, recordJob, report, finish } from "./history.mjs";
-import { profiles, runAgy } from "./agy.mjs";
+import { cliPath, selectProfile } from "./profiles.mjs";
+import { runAgy } from "./agy.mjs";
 import { terminateProcessTree } from "./process.mjs";
 
 const pending = new Set();
@@ -130,6 +131,7 @@ export async function runTool(name, args, signal, expected = undefined, worker =
     throw new Error("A task is busy. Check status before resuming or select an idle conversation by ID.");
   }
   const continuing = args.resume || args.conversationId;
+  const executable = cliPath(false);
   const previous = continuing ? resumeCandidate(root, args.sessionId, args.conversationId) : null;
   if (continuing && !previous) throw new Error("Unknown conversation in this workspace.");
   const conversationId = previous?.result.conversationId;
@@ -139,26 +141,26 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   if (name === "antigravity_task" && !args.prompt && (!previous || purpose !== "consult")) {
     throw new Error("A prompt is required except for a read-only continuation.");
   }
-  const model = args.model ?? previous?.profile.model ?? null;
-  const effort = args.effort ?? previous?.profile.effort ?? null;
-  const profile = { model, effort };
-  if (model && effort && !profiles.some(p => p.model === model && p.effort === effort)) {
-    throw new Error("Model and effort must match the selected profile.");
-  }
-  if (previous && (previous.profile.model !== model || previous.profile.effort !== effort)) {
-    throw new Error("Model and effort must match the original conversation.");
-  }
+  if (activeJobs().length + pending.size >= maxRunning) throw new Error("Too many active audits.");
+  if (!executable && !args.preview) throw new Error("agy is missing from PATH.");
+  const selection = selectProfile(args, previous?.profile, setup, signal, executable);
+  pending.add(selection);
+  let selected;
+  try { selected = await selection; }
+  finally { pending.delete(selection); }
+  signal.throwIfAborted();
+  const {profile, profiles, catalogSource} = selected;
   const running = activeJobs();
   if (running.length + pending.size >= maxRunning) throw new Error("Too many active audits.");
   if (setup) {
-    const probe = runAgy({ profile, signal, prompt: null, conversationId: null });
+    const probe = runAgy({ executable, profile, signal, prompt: null, conversationId: null });
     pending.add(probe);
     try {
       await probe;
     } finally {
       pending.delete(probe);
     }
-    return { status: "ready", profile, profiles, reviewGate: root ? reviewGate(root) : undefined };
+    return { status: "ready", profile, profiles, catalogSource, reviewGate: root ? reviewGate(root) : undefined };
   }
   if (previous && running.some(job => job.conversationId === conversationId)) throw new Error("Conversation is busy.");
   let input = args.prompt ?? "Continue the previous discussion with the next unresolved step. Give read-only advice using only the prior evidence.";
@@ -182,7 +184,7 @@ export async function runTool(name, args, signal, expected = undefined, worker =
     digest: digest(input), done: null, result: null, error: undefined
   };
   recordJob(job);
-  job.done = runAgy({ prompt, profile, conversationId, signal: controller.signal,
+  job.done = runAgy({ executable, prompt, profile, conversationId, signal: controller.signal,
     onReady: () => { job.phase = "awaiting-response"; } }).then(result => {
     job.result = result;
     if (purpose === "adversarial") job.result.review = parseVerdict(result.response);
@@ -235,6 +237,7 @@ export async function runStop(root, sessionId, turnId, signal) {
   signal.throwIfAborted();
   if (snapshot.snapshotDigest !== decision.value) return block("Antigravity snapshot changed. Nothing sent. Recheck scope before a manual review.");
   decision.verify();
+  const executable = cliPath();
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal.addEventListener("abort", abort, {once:true});
@@ -252,7 +255,7 @@ export async function runStop(root, sessionId, turnId, signal) {
   const retrieval = process.platform === "win32" ? "" :
     " Full output: `$antigravity:result " + job.jobId + " --session-id " + job.sessionId + "`.";
   recordJob(job);
-  job.done = runAgy({prompt, profile:{}, conversationId:null, signal:controller.signal, onReady: () => {
+  job.done = runAgy({executable, prompt, profile:{}, conversationId:null, signal:controller.signal, onReady: () => {
     decision.verify();
     job.phase = "awaiting-response";
   }}).then(async result => {

@@ -3,25 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { resolveTrustedCommand, terminateProcessTree } from "./process.mjs";
+import { terminateProcessTree } from "./process.mjs";
+import { cliPath } from "./profiles.mjs";
 
-// Profile IDs encode the effort level. Orchestrator rejects --effort.
-const standard = ["high", "medium", "low"];
-const extended = ["xhigh", ...standard];
-const families = {
-  "gemini-4-neon": extended,
-  "gemini-4-carbon": standard,
-  "gemini-helium": extended,
-  "gemini-4-hydrogen": extended,
-  "claude-opus-5-5": standard,
-  "claude-sonnet-5-5": standard
-};
-export const profiles = [
-  ...Object.entries(families).flatMap(([family, levels]) =>
-    levels.map(effort => ({ model: `${family}-${effort}`, effort }))),
-  { model: "gemini-pro-orchestrator-neon", effort: null },
-  { model: "gemini-pro-orchestrator", effort: null }
-];
 const timeoutMs = 15 * 60_000;
 const maxStreamBytes = 16 * 1024 * 1024;
 const settings = {
@@ -31,7 +15,7 @@ const settings = {
 };
 
 /** Start an isolated CLI process with per-session tool restrictions. */
-export async function runAgy({ prompt, profile, conversationId, signal, onReady = () => {} }) {
+export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, signal, onReady = () => {} }) {
   signal.throwIfAborted();
   if (process.env.ANTIGRAVITY_AUDIT_ACTIVE) throw new Error("Nested delegation is disabled.");
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-audit-"));
@@ -43,10 +27,8 @@ export async function runAgy({ prompt, profile, conversationId, signal, onReady 
     ];
     if (profile.model) args.push("--model", profile.model);
     if (profile.effort) args.push("--effort", profile.effort);
+
     if (conversationId) args.push("--conversation", conversationId);
-    const command = process.platform === "win32" ? "agy.exe" : "agy";
-    const executable = resolveTrustedCommand(command, process.env, cwd);
-    if (!executable) throw new Error(`${command} is missing from PATH.`);
     const child = spawn(executable, args, {
       cwd, detached: process.platform !== "win32", windowsHide: true,
       env: { ...process.env, PWD: cwd, ANTIGRAVITY_AUDIT_ACTIVE: "1" },

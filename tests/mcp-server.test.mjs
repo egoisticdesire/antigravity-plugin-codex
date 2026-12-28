@@ -904,3 +904,19 @@ test("a replacement worker cannot spend a previous Stop approval", integration, 
     assert.equal(fs.existsSync(receipt), false);
   }
 });
+
+test("model discovery accepts a new exact ID, validates efforts and preserves defaults", integration, async t => {
+  const {call,cwd} = client(t,{FAKE_CATALOG:"Fetching available models...\nfuture-2-max\tFuture (Max)\nfuture-auto\tAutomatic"});
+  const setup = await call("setup");
+  assert.equal(setup.catalogSource,"cli");
+  assert.deepEqual(setup.profiles,[{model:"future-2-max",effort:"max"},{model:"future-auto",effort:null}]);
+  assert.deepEqual(setup.profile,{model:null,effort:null});
+  const args = {cwd,model:"future-2-max",effort:"max",prompt:"Explain",purpose:"consult",background:false};
+  const result = await call("task",args);
+  assert.equal(result.model,args.model);
+  assert.equal(result.effort,args.effort);
+  assert.match(await call("task",{...args,effort:"low"},true),/match/);
+  assert.match(await call("task",{...args,model:"unknown-max"},true),/Unknown/);
+  assert.match(await call("task",{...args,model:"--project"},true),/exact/);
+  assert.equal((await call("task",{...args,model:"future-auto",effort:undefined,resume:true})).effort,null);
+});

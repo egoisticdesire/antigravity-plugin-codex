@@ -6,6 +6,10 @@ import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 
 const args = process.argv.slice(2);
+if (args[0] === "models") {
+  if (process.env.FAKE_CATALOG) console.log(process.env.FAKE_CATALOG);
+  process.exit(0);
+}
 const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : null;
 const model = flag("--model");
 const effort = flag("--effort");

@@ -1,5 +1,5 @@
 import { adversarialInstructions } from "./verdict.mjs";
-import { profiles } from "./agy.mjs";
+import { efforts } from "./profiles.mjs";
 
 export const defaultWaitMs = 20_000;
 export const maxWaitMs = 120_000;
@@ -7,8 +7,8 @@ const cwd = { type: "string", description: "Absolute workspace directory. Use th
 const text = { type: "string", minLength: 1 };
 const flag = { type: "boolean" };
 const selection = {
-  model: { type: "string", enum: profiles.map(p => p.model), description: "Exact agy model ID. Omit for the CLI default." },
-  effort: { type: "string", enum: [...new Set(profiles.map(p => p.effort).filter(Boolean))], description: "Optional effort. Match the model suffix if supplied." }
+  model: { type: "string", minLength: 1, description: "Exact agy model ID. Omit for the CLI default." },
+  effort: { type: "string", enum: efforts, description: "Optional effort. Match the model suffix if supplied." }
 };
 const workspace = { cwd, sessionId: { ...text, description: "Optional host session identifier. Use consistently to isolate jobs." } };
 const common = { ...workspace, ...selection, background: { ...flag, description: "Default true. Poll result with jobId." } };
