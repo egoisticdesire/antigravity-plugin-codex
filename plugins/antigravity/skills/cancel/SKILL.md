@@ -9,6 +9,6 @@ Accept `--cwd DIR` (alias `-C`) to select an authorized workspace. Resolve it to
 
 Use `antigravity_cancel` with an absolute `cwd` in the same checkout (the original directory outside Git), the original `sessionId` if used (accept `--session-id ID`), and the requested `jobId`. Only omit the ID for an unqualified cancellation of the sole active job. If several are active, use `antigravity_status` and ask which ID to stop. Never guess, cancel all, or kill a process by PID.
 
-Return the job ID and actual terminal state. An already finished job stays finished. Do not retry by starting a new task.
+Return the cancellation report verbatim, including the job ID and actual terminal state. An already finished job stays finished. Do not retry by starting a new task.
 
 Accept a unique ID prefix in the original workspace and session. On ambiguity request a longer ID. Use the returned full job ID for further calls.

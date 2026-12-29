@@ -1,8 +1,9 @@
 # Antigravity plugin for Codex (`antigravity-plugin-codex`)
 
 Ask Google Antigravity for an independent review from a Codex session. Codex
-collects a Git snapshot or a specific excerpt, sends it through the local
-`agy` CLI, and brings the findings back to the same conversation.
+prepares the Git changes and a private copy of the project's text files.
+Antigravity can inspect related code through the local `agy` CLI and return
+findings to the same conversation.
 
 > Unofficial community fork of [codex-plugin-antigravity](https://github.com/egoisticdesire/codex-plugin-antigravity),
 > based on [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc).
@@ -12,7 +13,7 @@ collects a Git snapshot or a specific excerpt, sends it through the local
 
 - **Independent reviews** of staged, unstaged and untracked changes or a branch relative to its merge base.
 - **Adversarial reviews** that focus on failure paths, races, rollback and stale state.
-- **Text-only consultations** for selected code, a design question or a follow-up on a previous finding.
+- **Consultations** on selected text or an authorized checkout, including follow-ups on previous findings.
 - **Background jobs** with status, result retrieval and cancellation.
 - **[Eight chat skills](#commands-in-chat)**, [eight MCP tools](./plugins/antigravity/MCP.md) and optional hooks for slash aliases and review on stop.
 - **Session handoff** and named background sessions with reconnect support on macOS and Linux. The Node.js runtime needs no npm dependencies.
@@ -20,7 +21,7 @@ collects a Git snapshot or a specific excerpt, sends it through the local
 ## Requirements
 
 - Codex with support for `codex plugin marketplace` and `codex plugin add`.
-- Antigravity CLI (`agy`), authenticated with your Antigravity account. The integration was tested with CLI 1.6.4.
+- Antigravity CLI (`agy`), authenticated with your Antigravity account. Workspace reviews were tested with CLI 1.6.5.
 - Node.js 20 or later and Git with support for `git config --show-scope` and `GIT_NO_LAZY_FETCH`. Codex must be able to find `node`, `git` and `agy` on its PATH.
 - On Windows, put the native `agy.exe` on PATH. Batch wrappers are unsupported.
 
@@ -76,8 +77,10 @@ $antigravity:setup
 If the CLI is missing, setup offers the official installer and checks again
 after an approved installation. Authentication stays interactive.
 
-A successful check returns `ready`. Setup starts the CLI with empty input.
-It checks initialization without submitting a review prompt. The returned
+A successful check returns `ready`. Setup reports CLI and Node.js versions,
+checks `agy login --status` unless a Gemini API key is configured and starts
+the CLI with empty input. It sends no review prompt and cannot validate a key
+or verify quota. The returned
 `profiles` list describes the plugin's supported combinations. Run `agy models`
 to see which are available to your account.
 
@@ -141,6 +144,7 @@ Direct skill mentions work without either hook. Recheck trust after updates.
 
 ### Review scope and execution
 
+- Both Git reviews can look up unchanged code, callers and tests. Use `--snapshot-only` to share the diff without file access or `$antigravity:rescue --read-workspace` to investigate code without requiring a change.
 - `--scope working-tree` includes staged and unstaged changes and nonignored untracked text. Chat reviews default to `auto` without a base. Direct MCP callers default to working-tree.
 - `--base REF` selects committed changes from the merge base to HEAD. It conflicts with `--scope working-tree`. With `--scope branch`, Git can also infer the base. Use `--scope auto` to select a branch comparison only when the working tree is clean.
 - Trailing focus text guides the reviewer. It never narrows the material sent. For one file, selected hunks or staged-only changes, ask Codex to send just the sanitized excerpt.
@@ -151,11 +155,21 @@ Direct skill mentions work without either hook. Recheck trust after updates.
 - `$antigravity:result JOB_ID --wait` polls that job until terminal. The per-poll timeout accepts 0 to 120000 ms. The default is 20000 ms. Zero requests an immediate check.
 - `$antigravity:cancel JOB_ID` cancels only the selected job. Cancelling a poll leaves the job running.
 
+### Where does the review appear in Codex?
+
+Look for the Antigravity tool call in the current chat. Codex runs the plugin
+directly, without starting a separate Codex subagent. Use
+`$antigravity:status JOB_ID` to see the elapsed time and, when available,
+the latest input or response event from the CLI. A gap between events can
+occur while Antigravity is working. Checking status sends no new prompt.
+
 ### Consultation and handoff
 
 Use `$antigravity:rescue --resume` (alias `--resume-last`) for the latest successful task or
 `$antigravity:rescue --thread-id ID` for a particular conversation, including a
 review. Use `--fresh` to start over. These three choices are mutually exclusive.
+Use `--non-resumable` on a new task to exclude it from plugin continuation.
+The CLI can still save the conversation and the plugin retains the result.
 When a candidate exists and no mode was specified, interactive Rescue asks once
 whether to continue or start fresh. Excerpt reviews never replace the candidate.
 An active task blocks implicit continuation. Use an explicit ID for another idle conversation.
@@ -307,23 +321,37 @@ model. The plugin never downgrades a requested effort.
 
 ## Data handling and limits
 
-The chat skills inspect a local Git preview and pin its digest for submission. If it changes, repeat the preflight. Check the material for secrets and confirm that it may be shared with Antigravity.
+Git reviews allow Antigravity to read and search repository text, including
+unchanged files. The chat skills preview the scope and pin a digest of the
+changes and available files. If they change, repeat the preflight. Check that
+you can share the project. For limited authorization, use `--snapshot-only`
+for the diff or supply a sanitized excerpt for a smaller scope.
 A Git review can include file names, deleted lines, commit subjects, branch names
 and untracked files. Git ignore rules do not hide changes to tracked files.
 The collector uses `--no-renames`, so a rename can include both complete file
 versions. Check the staged and unstaged diffs or the branch comparison with
 `--no-renames` and inspect untracked text before sending.
 The collector disables repository-local filter commands. If an unstaged or
-untracked file uses a disabled filter, or a review involves a custom external
+untracked file uses a Git filter, or a review involves a custom external
 diff command or text conversion, automatic review stops because the raw
 content may differ from what Git normally displays. Use a sanitized excerpt
 for filtered, sensitive or narrowly scoped reviews.
 
-The audit process starts `agy` in a temporary directory with slash expansion
-disabled and session deny rules for commands, file operations, MCP and URL access.
-It checks the working directory, permission mode and requested model before
-sending the prompt. It rejects reported tool and subagent steps. These checks
-depend on the CLI's enforcement and do not provide operating-system isolation.
+For Git reviews the plugin prepares a private directory with `changes.txt`, a file list and
+regular UTF-8 text under `repo/`. It uses Git objects from the index and
+overlays unstaged and nonignored new files for working-tree reviews. Branch
+reviews use the selected commit without local edits. Rescue with `--read-workspace`
+includes only current working files and a file list. It omits patches, deleted
+files and index-only versions. The plugin skips links,
+binary and filtered context files and removes the directory after the run.
+A cleanup failure returns a warning alongside the result.
+
+The audit process starts `agy` with slash expansion disabled and session
+restrictions on commands, writes, MCP and URL access. It checks the working
+directory, permission mode and model before sending the prompt. It rejects
+unexpected tool events and subagents. Snapshot-only reviews, Stop and plain
+text tasks disable file tools. These controls depend on the CLI and do not
+provide operating-system isolation.
 A selected project can add its folders and instructions to the CLI context.
 The temporary working directory does not exclude project resources.
 Adversarial reviews request the bundled JSON Schema from the CLI and verify
@@ -331,16 +359,18 @@ the final structured verdict locally, including consistency with the findings.
 
 | Limit | Behavior |
 | --- | --- |
-| Review material | Up to 512 KiB, including Git context and focus text |
-| Untracked text | Up to 24 KiB per file, 20 files and 128 KiB total |
-| Parallelism | Four concurrent operations per worker, including Git collection. Connection-local setup probes share the anonymous limit. |
-| Runtime | Up to 60 seconds for Git collection and 15 minutes per CLI run |
+| Git reviews | Antigravity reads changes on demand above two changed files, 256 KiB of Git content or 512 KiB including the focus and heading. The plugin checks for a successful read of `changes.txt`. A read alone cannot establish complete coverage. |
+| Inline input | 512 KiB for prompts, focus with its heading, snapshot-only reviews and Stop. Large project reviews send a summary and make the full diff available locally. |
+| Untracked text | The 24 KiB per file, 20 files and 128 KiB total limits apply to snapshot-only and Stop reviews. Project reviews use the private copy. |
+| Parallelism | No plugin cap on independent jobs. Only one continuation at a time per conversation in a session. Antigravity account limits and local resources still apply. |
+| Manual reviews and tasks | No plugin deadline. A poll can return `running` while the same job continues. Cancel a job explicitly to stop it. |
+| Other deadlines | 60 seconds for Git collection, 15 minutes for the empty setup probe and 14 minutes for the optional Stop review inside the 900-second hook |
 | CLI output | Up to 16 MiB of streamed output per run |
-| Job history | Up to 64 jobs in memory per worker. Named sessions also retain finished jobs on disk. |
+| Job history | All active jobs and the last 64 completions per worker in memory. Named sessions also retain finished jobs on disk. |
 
 The plugin rejects unmerged working trees, non-UTF-8 Git output, detected binary patches, skipped untracked content, dirty
-submodules and changed Git links. Split large reviews into labeled excerpts
-and record what each excerpt covers.
+submodules and changed Git links. Local disk space, Git collection time,
+model context size and account quotas still apply.
 
 ## FAQ
 
@@ -351,7 +381,7 @@ Check access with `agy models`. Reviews use your Antigravity account and quota.
 
 ### Can the reviewer edit files or run tests?
 
-The reviewer works from supplied material. Codex keeps responsibility for
+The reviewer can inspect the approved code. Codex keeps responsibility for
 running tests, confirming findings and making authorized changes. The transfer skill sends an authorized summary only.
 
 ### How long can I reconnect?
@@ -387,7 +417,7 @@ skills. The plugin uses the installed `agy` CLI instead of a Codex app-server
 broker. The CLI supports a conversation ID but has no equivalent for Codex
 thread read state, archive, guaranteed ephemeral runs or transcript import.
 The plugin never simulates those modes or auto-selects a different model.
-Review materials are explicit snapshots, and Codex retains workspace write
+Reviewers can browse a private project copy. Codex retains workspace write
 access. Check [the comparison](./PARITY.md) for the source mapping.
 
 ### Why is a tool missing?
@@ -395,6 +425,38 @@ access. Check [the comparison](./PARITY.md) for the source mapping.
 Check the installed plugin and MCP server, then open a fresh chat.
 If an alias is unavailable, use the named skill directly. For an unknown job
 check the original directory and session ID before starting another request.
+
+## Terminal commands
+
+The [companion](./plugins/antigravity/scripts/antigravity-companion.mjs)
+uses the same runtime as the chat tools. Run it from the repository root or
+use the installed script's absolute path. Start with a local preview.
+
+```sh
+node plugins/antigravity/scripts/antigravity-companion.mjs --help
+node plugins/antigravity/scripts/antigravity-companion.mjs setup --json
+node plugins/antigravity/scripts/antigravity-companion.mjs review -C /path/to/repo --scope working-tree --preview --json
+```
+
+After verifying all content and sharing permission, replace `DIGEST` with
+the returned `snapshotDigest` and `JOB_ID` with the ID from the launch.
+
+```sh
+node plugins/antigravity/scripts/antigravity-companion.mjs review -C /path/to/repo --scope working-tree --snapshot-digest DIGEST --background
+node plugins/antigravity/scripts/antigravity-companion.mjs status -C /path/to/repo JOB_ID
+node plugins/antigravity/scripts/antigravity-companion.mjs result -C /path/to/repo JOB_ID --wait
+```
+
+Without `--preview` a review sends the selected Git scope immediately.
+Terminal reviews default to `auto`. The companion waits by default.
+Detached terminal launches require macOS or Linux. Keep the same
+`--session-id` and launch environment for live control. The default session
+is `CODEX_THREAD_ID` when present, otherwise `cli`.
+
+Use `task` (alias `rescue`) with text, stdin or `--prompt-file FILE`.
+Use `task-resume-candidate` for a local lookup. Terminal `transfer` sends
+the supplied handoff unchanged. Supply only an approved plain-text summary.
+Use the chat skill for conversation exports. See [terminal options](./plugins/antigravity/MCP.md#terminal-options).
 
 ## Development
 
@@ -407,6 +469,9 @@ npm test
 
 For a release, `npm run bump-version -- X.Y.Z` updates the package, lockfile and plugin manifest.
 The build type-checks the JavaScript sources without generating runtime files.
+GitHub Actions is disabled in this repository. When enabled, CI runs on
+Linux and Windows with Node.js 24 for pull requests and pushes to main.
+Manual runs cover Linux, Windows and macOS on Node.js 20, 22 and 24.
 Tests use temporary Git repositories and a fake CLI. The executable MCP fixture
 requires POSIX. See the [package guide](./plugins/antigravity/README.md) and
 [changelog](./plugins/antigravity/CHANGELOG.md).

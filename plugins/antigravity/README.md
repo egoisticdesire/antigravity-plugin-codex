@@ -81,10 +81,23 @@ Windows supports project selection without automatic naming.
 ## First review
 
 Enter `$antigravity:setup` in a new chat. If needed, approve or skip the offered CLI installation. Check the changes for secrets before
-requesting a review. The reviewer receives the submitted material through
-Antigravity. A working-tree review includes untracked text across the repository.
+requesting a review. The reviewer can search and read a private copy of
+repository text, including unchanged code. A working-tree review includes
+nonignored untracked text. A branch review uses the committed tree. Large
+diffs are available as a local file during the review. Use `--snapshot-only`
+for a diff alone or `--read-workspace` for a repository consultation.
 
 For direct integrations, see the [MCP tool reference](./MCP.md).
+Run `node scripts/antigravity-companion.mjs --help` from the plugin directory
+for [terminal commands](./MCP.md#terminal-options). Select a project with
+`--cwd` and inspect Git material with `--preview` before sharing it.
+
+Reviews run as tool calls in the current Codex chat without a separate
+Codex subagent. Use `$antigravity:status JOB_ID` for elapsed time and the
+latest input, file reading or response event. Checking status sends no new prompt.
+The plugin sets no deadline for manual reviews or tasks and no fixed limit
+on independent jobs. Antigravity account limits still apply. A poll can end
+while the job continues. Use `$antigravity:cancel JOB_ID` to stop it.
 
 Use `--session-id ID` for a named session. Keep the same ID for follow-ups.
 Jobs are shared within a Git checkout. Outside Git, keep the original
@@ -101,7 +114,9 @@ are not automatically deleted. Anonymous jobs stay in memory on the original
 connection. Antigravity has its own conversation history. Stop approval
 remains specific to the exact directory.
 
-Setup queries `agy models` and identifies whether the catalog is live or bundled.
+Setup reports CLI and Node.js versions, checks sign-in status when a Gemini
+API key is absent and identifies whether the model catalog is live or bundled.
+It cannot verify quota or the validity of a configured key.
 Use an exact model ID and a matching effort. A continuation inherits the last
 profile unless you explicitly select a new one. Use fresh conversations for
 independent reviews.

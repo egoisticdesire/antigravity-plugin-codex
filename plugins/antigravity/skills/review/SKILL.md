@@ -9,4 +9,4 @@ Accept `--cwd DIR` (alias `-C`) to select an authorized workspace. Resolve it to
 
 Call `antigravity_review` for a fresh assessment. Use the [review procedure](references/procedure.md) for scope, disclosure checks, execution and reporting.
 
-Accept `[--wait|--background] [--scope auto|working-tree|branch] [--base REF] [--model ID] [--effort LEVEL]` and optional focus text. Keep the user's acceptance criteria. Check correctness and regressions. Do not broaden a request for selected files to the entire repository. Review alone never authorizes edits.
+Accept `[--wait|--background] [--scope auto|working-tree|branch] [--base REF] [--snapshot-only] [--model ID] [--effort LEVEL]` and optional focus text. Keep the user's acceptance criteria. Check correctness and regressions. Do not broaden a request for selected files to the entire repository. Review alone never authorizes edits.
