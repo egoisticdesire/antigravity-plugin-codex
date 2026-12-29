@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
+import { cliEnvironment, scratchParent } from "./fs.mjs";
 import path from "node:path";
 import { resolveTrustedCommand } from "./process.mjs";
 
@@ -22,7 +22,7 @@ const bundled = [
 ];
 const modelId = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/;
 export const efforts = ["none", "low", "medium", "high", "xhigh", "max"];
-const catalogTimeoutMs = 30_000;
+const metadataTimeoutMs = 30_000;
 
 export function cliPath(required = true) {
   const executable = resolveTrustedCommand(process.platform === "win32" ? "agy.exe" : "agy");
@@ -41,18 +41,18 @@ export function parseCatalog(output) {
   return [...entries.values()];
 }
 
-/** Query the installed CLI only on setup or when a new profile needs validation. */
-async function catalog(signal, executable) {
+/** Keep metadata probes outside the workspace and discard free-form errors. */
+async function probe(signal, executable, args) {
   signal.throwIfAborted();
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-models-"));
+  const cwd = fs.mkdtempSync(path.join(scratchParent(), "antigravity-probe-"));
   try {
-    const output = await new Promise(resolve => {
-      const child = execFile(executable, ["models"], {
-        cwd, timeout:catalogTimeoutMs, killSignal:"SIGKILL", windowsHide:true,
-        env:{...process.env, PWD:cwd, ANTIGRAVITY_AUDIT_ACTIVE:"1"}
+    const result = await new Promise(resolve => {
+      const child = execFile(executable, args, {
+        cwd, timeout:metadataTimeoutMs, killSignal:"SIGKILL", windowsHide:true,
+        env:cliEnvironment(cwd)
       }, (error, stdout) => {
         signal.removeEventListener("abort",abort);
-        resolve(error ? "" : stdout);
+        resolve({code:error ? error.code : 0, output:error ? "" : stdout});
       });
       // Wait for close before removing the probe directory. The built-in
       // AbortSignal may deliver its callback while the child is still live.
@@ -65,11 +65,28 @@ async function catalog(signal, executable) {
       child.stdin.end();
     });
     signal.throwIfAborted();
-    const live = parseCatalog(output);
-    return live.length ? {profiles:live, catalogSource:"cli"} : {profiles:bundled, catalogSource:"bundled"};
+    return result;
   } finally {
     fs.rmSync(cwd, {recursive:true,force:true});
   }
+}
+
+async function catalog(signal, executable) {
+  const {output} = await probe(signal, executable, ["models"]);
+  const live = parseCatalog(output);
+  return live.length ? {profiles:live, catalogSource:"cli"} : {profiles:bundled, catalogSource:"bundled"};
+}
+
+export async function installationInfo(signal, executable) {
+  // A configured API key can be used independently of interactive sign-in.
+  const keyConfigured = Boolean(process.env.GEMINI_API_KEY);
+  const login = keyConfigured ? null : await probe(signal, executable, ["login", "--status"]);
+  if (login?.code === 1) throw new Error("Antigravity is signed out. Run agy login and repeat setup.");
+  const authStatus = keyConfigured ? "key-configured" : login?.code === 0 ? "signed-in" : "unknown";
+  const {output} = await probe(signal, executable, ["--version"]);
+  const version = output.trim();
+  const cliVersion = /^v?\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(version) ? version : null;
+  return {cliVersion, nodeVersion:process.versions.node, authStatus};
 }
 
 /** Explicit changes replace the model/effort pair. Never attach a stale suffix to a new model. */

@@ -9,7 +9,7 @@ import { reviewGate, prepareGate, digest, gateTurn, takeDecision } from "./gate.
 import { buildPrompt } from "./requests.mjs";
 import { activeJobs, activeTask, candidateInfo, inspect, resumeCandidate, recordJob, report, settledReport, finish } from "./history.mjs";
 import { companionTitle, projectFor } from "./conversations.mjs";
-import { cliPath, selectProfile } from "./profiles.mjs";
+import { cliPath, installationInfo, selectProfile } from "./profiles.mjs";
 import { fullResult, historyScope } from "./journal.mjs";
 import { AntigravityLimitError, runAgy } from "./agy.mjs";
 import { terminateProcessTree } from "./process.mjs";
@@ -161,14 +161,17 @@ export async function runTool(name, args, signal, expected = undefined, worker =
   const running = activeJobs();
   if (running.length + pending.size >= maxRunning) throw new Error("Too many active audits.");
   if (setup) {
-    const probe = runAgy({ executable, profile, signal, prompt: null, conversationId: null });
+    const probe = installationInfo(signal, executable).then(async info => {
+      await runAgy({ executable, profile, signal, prompt: null, conversationId: null });
+      return info;
+    });
     pending.add(probe);
     try {
-      await probe;
+      const info = await probe;
+      return { status: "ready", ...info, profile, profiles, catalogSource, reviewGate: root ? reviewGate(root) : undefined };
     } finally {
       pending.delete(probe);
     }
-    return { status: "ready", profile, profiles, catalogSource, reviewGate: root ? reviewGate(root) : undefined };
   }
   if (previous) {
     if ((args.resume && activeTask(root, args.sessionId, args.cwd)) || running.some(job => job.conversationId === conversationId)) {

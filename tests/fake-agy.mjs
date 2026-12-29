@@ -6,6 +6,15 @@ import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 
 const args = process.argv.slice(2);
+if (args[0] === "login") {
+  assert.deepEqual(args, ["login","--status"]);
+  console.log("private account information");
+  process.exit(Number(process.env.LOGIN_STATUS || 0));
+}
+if (args[0] === "--version") {
+  console.log(process.env.FAKE_VERSION || "1.6.4");
+  process.exit(0);
+}
 if (args[0] === "models") {
   if (process.env.FAKE_CATALOG) console.log(process.env.FAKE_CATALOG);
   process.exit(0);

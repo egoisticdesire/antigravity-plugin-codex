@@ -72,6 +72,24 @@ test("MCP checks the profile before submitting data and rejects unsupported pair
   assert.match(await wrong.call("setup", {model:"gemini-4-neon-low"}, true), /Unexpected/);
 });
 
+test("setup checks login and version without printing private metadata or consuming a model turn", integration, async t => {
+  const receipt = path.join(makeTempDir(),"receipt");
+  const signedIn = await client(t,{RECEIPT:receipt}).call("setup");
+  assert.equal(signedIn.authStatus,"signed-in");
+  assert.equal(signedIn.cliVersion,"1.6.4");
+  assert.equal(signedIn.nodeVersion,process.versions.node);
+  const out = client(t,{RECEIPT:receipt,LOGIN_STATUS:"1"});
+  const failed = await out.call("setup",{},true);
+  assert.match(failed,/agy login/);
+  const key = await client(t,{RECEIPT:receipt,LOGIN_STATUS:"1",GEMINI_API_KEY:"fake-credential"}).call("setup");
+  assert.equal(key.authStatus,"key-configured");
+  const unknown = await client(t,{RECEIPT:receipt,LOGIN_STATUS:"2",FAKE_VERSION:"private diagnostic"}).call("setup");
+  assert.equal(unknown.authStatus,"unknown");
+  assert.equal(unknown.cliVersion,null);
+  assert.doesNotMatch(JSON.stringify([signedIn,failed,key,unknown]),/private|fake-credential/);
+  assert.equal(fs.existsSync(receipt),false);
+});
+
 test("working tree, branch, and explicit follow-up stay scoped to the selected workspace", integration, async t => {
   const {cwd,call} = client(t);
   const file = path.join(cwd,"app.js");
