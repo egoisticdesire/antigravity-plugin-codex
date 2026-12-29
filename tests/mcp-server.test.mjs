@@ -1705,6 +1705,28 @@ test("model discovery accepts a new exact ID, validates efforts and preserves de
   assert.equal((await call("task",{...args,model:"future-auto",effort:undefined,resume:true})).effort,null);
 });
 
+test("startup model failures preserve the requested profile without exposing diagnostics", integration, async t => {
+  const profile = {model:"gemini-4-neon-xhigh",effort:"xhigh"};
+  const reason = 'invalid model selection (--model "gemini-4-neon-xhigh" --effort "xhigh"): --effort is not supported for model "gemini-4-neon-xhigh" private';
+  const message = "Antigravity could not start with the requested model or effort. Check connectivity and run agy models. No prompt was sent.";
+  const {cwd,call} = client(t,{INIT_FAILURE:reason});
+  const job = JSON.parse(await call("task",{...profile,cwd,prompt:"inspect",background:false},true));
+  assert.equal(job.status,"failed");
+  assert.equal(job.error,message);
+  assert.equal(job.model,profile.model);
+  assert.equal(job.effort,profile.effort);
+  assert.equal(JSON.parse(await call("result",{cwd,jobId:job.jobId},true)).error,message);
+  assert.match(await call("setup",{effort:"xhigh"},true),/current Antigravity model/);
+  for (const [error,expected] of [
+    [{message:reason},message],
+    [reason+" HTTP 429","Antigravity rate limit reached (HTTP 429)."],
+    ["unrelated private failure","Antigravity could not start the session. No prompt was sent."]
+  ]) {
+    const init = client(t,{INIT_REPLY:JSON.stringify({status:"ERROR",error})});
+    assert.equal(await init.call("setup",profile,true),expected);
+  }
+});
+
 test("quota failures keep the reported reset interval but omit private CLI diagnostics", integration, async t => {
   const error = "transport error (ResourceExhausted, HTTP 429): Individual quota reached. " +
     "Please upgrade your subscription to increase your limits. Resets in 1h2m41s.: RESOURCE_EXHAUSTED private";

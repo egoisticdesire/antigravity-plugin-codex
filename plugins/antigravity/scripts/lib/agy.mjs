@@ -78,16 +78,27 @@ function inspectRead(step, cwd, conversation) {
 /** Only expose known diagnostics, never the CLI's free-form error text. */
 export class AntigravityLimitError extends Error {}
 
-function checkLimit(reply, expectedId) {
+function checkFailure(reply, expectedId, startupProfile) {
   if (!reply || reply.status === "SUCCESS" ||
       (expectedId && reply.conversation_id && reply.conversation_id !== expectedId)) return;
-  const message = typeof reply.error === "string" ? reply.error : reply.error?.message;
-  if (typeof message !== "string") return;
+  const detail = typeof reply.error === "string" ? reply.error : reply.error?.message;
+  const message = typeof detail === "string" ? detail : "";
   const quota = /\bquota (?:reached|exhausted|exceeded)\b/i.test(message);
-  if (!quota && !/\bHTTP 429\b/i.test(message)) return;
-  const reset = /\bresets in ((?:\d{1,6}[dhms]){1,4})(?=[.\s:]|$)/i.exec(message);
-  const reason = quota ? "Antigravity quota exhausted." : "Antigravity rate limit reached (HTTP 429).";
-  throw new AntigravityLimitError(reason + (reset ? " Resets in " + reset[1] + "." : ""));
+  if (quota || /\bHTTP 429\b/i.test(message)) {
+    const reset = /\bresets in ((?:\d{1,6}[dhms]){1,4})(?=[.\s:]|$)/i.exec(message);
+    const reason = quota ? "Antigravity quota exhausted." : "Antigravity rate limit reached (HTTP 429).";
+    throw new AntigravityLimitError(reason + (reset ? " Resets in " + reset[1] + "." : ""));
+  }
+  if (!startupProfile || reply.status !== "ERROR") return;
+  const unsupportedEffort = message.includes("--effort is not supported");
+  if (!startupProfile.model && startupProfile.effort && unsupportedEffort) {
+    throw new Error("The current Antigravity model does not support --effort. Omit effort or specify a compatible model ID.");
+  }
+  // agy can also reject a valid pair when fetching its model catalog fails.
+  if (unsupportedEffort || /invalid model selection/i.test(message)) {
+    throw new Error("Antigravity could not start with the requested model or effort. Check connectivity and run agy models. No prompt was sent.");
+  }
+  throw new Error("Antigravity could not start the session. No prompt was sent.");
 }
 
 /** Start an isolated CLI process with per-session tool restrictions. */
@@ -177,20 +188,18 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
       if (failure || !line.trim()) return;
       try {
         const event = JSON.parse(line);
-        if (event.event === "result" && !result) checkLimit(event.result,id ?? conversationId);
+        if (event.event === "result" && !result) checkFailure(event.result,id ?? conversationId,id ? undefined : profile);
         if (!id) {
-          if (!profile.model && profile.effort && event.result?.error?.includes?.("--effort is not supported")) {
-            throw new Error("The current Antigravity model does not support --effort. Omit effort or specify a compatible model ID.");
-          }
           const init = event.init;
-          id = event.conversation_id;
-          if (event.event !== "init" || typeof id !== "string" || !id ||
-              (conversationId && id !== conversationId) ||
+          const session = event.conversation_id;
+          if (event.event !== "init" || typeof session !== "string" || !session ||
+              (conversationId && session !== conversationId) ||
               !init || (profile.model && init.model !== profile.model) ||
               (profile.effort && init.effort != null && init.effort !== profile.effort) ||
-              init.permission_mode !== "request-review" || fs.realpathSync(init.cwd) !== fs.realpathSync(cwd)) {
+              init.permission_mode !== "request-review" || fs.realpathSync.native(init.cwd) !== fs.realpathSync.native(cwd)) {
             throw new Error("Unexpected Antigravity session, model, effort, directory or permissions.");
           }
+          id = session;
           onReady(child.pid);
           const message = { event: "user", message: { content: prompt } };
           child.stdin.end(prompt ? JSON.stringify(message) + "\n" : "");

@@ -85,8 +85,9 @@ if (process.env.EXPECT_SELECTION) {
   assert.deepEqual([model, effort], JSON.parse(process.env.EXPECT_SELECTION));
 }
 if (model && effort) assert.equal(effort, model.split("-").at(-1));
-if (process.env.INIT_FAILURE) {
-  emit({event:"result",result:{status:"ERROR",error:process.env.INIT_FAILURE}});
+if (process.env.INIT_FAILURE || process.env.INIT_REPLY) {
+  const result = process.env.INIT_REPLY ? JSON.parse(process.env.INIT_REPLY) : {status:"ERROR",error:process.env.INIT_FAILURE};
+  emit({event:"result",result});
   process.exit(1);
 }
 emit({event:"init",conversation_id:id,init:{
