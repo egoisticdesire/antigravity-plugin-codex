@@ -54,7 +54,7 @@ function client(t, env = {}, existingBin = undefined) {
     assert.equal(Boolean(result.isError), failed, JSON.stringify(result));
     return failed ? result.content[0].text : JSON.parse(result.content[0].text);
   }
-  return {cwd, request, call, child, closed, bin};
+  return {cwd, request, call, child, closed, bin, fixtureEnv};
 }
 
 const integration = { skip: process.platform === "win32", timeout: 15_000 };
@@ -1284,6 +1284,32 @@ test("status reports only scoped CLI activity without sending another prompt", i
     assert.equal(fs.readFileSync(receipt,"utf8"), "received\n");
   } finally {
     await call("cancel", args);
+  }
+});
+
+test("CLI and MCP can see and cancel each other's live jobs in the same environment", integration, async t => {
+  const {call,cwd,fixtureEnv} = client(t,{ANTIGRAVITY_SESSION_IDLE_MS:"50"});
+  const scope = {cwd,sessionId:"shared"};
+  const command = (name,...args) => {
+    const result = run("node",["plugins/antigravity/scripts/antigravity-companion.mjs",name,
+      "--cwd",cwd,"--session-id",scope.sessionId,"--json",...args],{env:fixtureEnv,timeout:5000});
+    assert.equal(result.status,0,result.stdout + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const cli = command("task","--background","STALL");
+  try {
+    await new Promise(resolve => setTimeout(resolve,150));
+    assert.equal((await call("status",scope)).active,1);
+    assert.equal((await call("cancel",{...scope,jobId:cli.jobId})).status,"cancelled");
+  } finally {
+    command("cancel",cli.jobId);
+  }
+  const mcp = await call("task",{...scope,prompt:"STALL"});
+  try {
+    assert.equal(command("status",mcp.jobId).status,"running");
+    assert.equal(command("cancel",mcp.jobId).status,"cancelled");
+  } finally {
+    await call("cancel",{...scope,jobId:mcp.jobId});
   }
 });
 

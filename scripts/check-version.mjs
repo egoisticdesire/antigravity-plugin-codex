@@ -21,6 +21,7 @@ const server = read(root + "/" + plugin.mcpServers).mcpServers[plugin.name];
 assert.equal(server.command, "node");
 assert.equal(server.cwd, "./");
 readFileSync(root + "/" + server.args[0]);
+readFileSync(root + "/scripts/antigravity-companion.mjs");
 const commands = ["setup", "review", "adversarial-review", "rescue", "status", "result", "cancel", "transfer"];
 for (const name of commands) {
   const dir = root + "/" + plugin.skills + "/" + name;
