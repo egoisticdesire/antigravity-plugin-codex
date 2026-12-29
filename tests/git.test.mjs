@@ -12,6 +12,17 @@ import {
   resolveReviewTarget
 } from "../plugins/antigravity/scripts/lib/git.mjs";
 import { initGitRepo, makeTempDir, run, runGitSetup, writeExecutable } from "./helpers.mjs";
+import { reviewTree } from "../plugins/antigravity/scripts/lib/review-tree.mjs";
+
+test("private review material can be removed after a completed review", async () => {
+  const dir = makeTempDir();
+  const tree = reviewTree(dir,false);
+  tree.add("lib/file.txt",Buffer.from("test"));
+  tree.finish("diff");
+  assert.equal(fs.readFileSync(path.join(dir,"repo","lib","file.txt"),"utf8"),"test");
+  await fs.promises.rm(dir,{recursive:true,force:true,maxRetries:3});
+  assert.equal(fs.existsSync(dir),false);
+});
 
 test("resolveReviewTarget prefers working tree when repo is dirty", () => {
   const cwd = makeTempDir();
@@ -508,6 +519,34 @@ test("a tracked embedded repository without .gitmodules contributes local change
   assert.deepEqual(collectReviewContext(repo, { mode: "working-tree" }).changedFiles, ["embedded"]);
 });
 
+test("clean workspace reviews skip context blobs for both targets", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd,"unchanged"),"text");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  const tree = {add() { assert.fail("Copied a file with no changes to review."); }};
+  for (const target of [{mode:"working-tree"},{mode:"branch",baseRef:"HEAD"}]) {
+    assert.equal(collectReviewContext(cwd,target,{includeDiff:true,tree}).fileCount,0);
+  }
+});
+
+test("workspace binary detection stops before a full overlay allocation", t => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const binary = Buffer.alloc(1024 * 1024);
+  fs.writeFileSync(path.join(cwd,"data"),binary);
+  const allocate = Buffer.allocUnsafe;
+  let allocated = false;
+  t.mock.method(Buffer,"allocUnsafe",size => {
+    if (size === binary.length + 1) allocated = true;
+    return allocate(size);
+  });
+  const result = collectReviewContext(cwd,{mode:"working-tree"},{includeDiff:true,tree:reviewTree(makeTempDir(),true)});
+  assert.ok(result.incomplete);
+  assert.equal(allocated,false);
+});
+
 test("automatic review handles an index listing larger than the Git output buffer", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
@@ -529,6 +568,13 @@ test("automatic review handles an index listing larger than the Git output buffe
   const target = resolveReviewTarget(cwd);
   assert.equal(target.mode, "working-tree");
   assert.deepEqual(collectReviewContext(cwd, target).changedFiles, ["new.txt"]);
+  runGitSetup(["add","new.txt"],cwd);
+  runGitSetup(["commit","-q","-m","new file"],cwd);
+  let count = 0;
+  const tree = {add() { count++; },skip() { assert.fail("Unexpected skipped file."); }};
+  const branch = collectReviewContext(cwd,{mode:"branch",baseRef:"HEAD~1"},{includeDiff:true,tree});
+  assert.deepEqual(branch.changedFiles,["new.txt"]);
+  assert.equal(count,paths.length+1);
 });
 
 test("Git root keeps trailing spaces adjacent to a sibling", {skip:process.platform==="win32"}, () => {

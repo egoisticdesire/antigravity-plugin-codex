@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { isUtf8 } from "node:buffer";
 
@@ -45,6 +46,29 @@ export function verifyBoundary(directory, boundary, repository) {
   if (boundary.root !== repository.root || current.root !== boundary.root || current.key !== boundary.key) {
     throw new Error("Git checkout boundary changed during collection.");
   }
+}
+
+// A concurrent review of another checkout must never encounter the
+// reviewer's temporary files among its own untracked files.
+export function scratchParent() {
+  const candidates = [os.tmpdir()];
+  if (process.platform !== "win32") candidates.push("/tmp");
+  for (const candidate of candidates) {
+    let parent;
+    try {
+      parent = fs.realpathSync.native(candidate);
+      if (!fs.statSync(parent).isDirectory()) continue;
+      fs.accessSync(parent,fs.constants.W_OK | fs.constants.X_OK);
+    } catch { continue; }
+    try { checkoutBoundary(parent); }
+    catch (error) { if (error.code === "NO_CHECKOUT") return parent; }
+  }
+  throw new Error("Select a temporary directory outside Git checkouts.");
+}
+
+export function cliEnvironment(cwd) {
+  const temp = scratchParent();
+  return {...process.env, PWD:cwd, TMPDIR:temp, TEMP:temp, TMP:temp, ANTIGRAVITY_AUDIT_ACTIVE:"1"};
 }
 
 const maxGitPointerBytes = 1024 * 1024;
