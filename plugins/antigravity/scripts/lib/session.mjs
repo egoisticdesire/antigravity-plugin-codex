@@ -19,9 +19,9 @@ const digest = value => createHash("sha256").update(value).digest("hex").slice(0
 
 function endpoint() {
   // A named worker inherits the first client's CLI and Git environment.
-  // Different launch contexts must not share it, even on the same account.
+  // Codex assigns a new call ID to every shell invocation in the same thread.
   const environment = Object.keys(process.env).sort()
-    .filter(key => !["_", "SHLVL", "OLDPWD", "PWD"].includes(key))
+    .filter(key => !["_", "SHLVL", "OLDPWD", "PWD", "CODEX_TOOL_CALL_ID"].includes(key))
     .map(key => [key, process.env[key]]);
   const profile = digest(JSON.stringify([profileHome(), import.meta.url, process.execPath, environment]));
   const dir = sessionDirectory();
@@ -36,7 +36,18 @@ function connect(address, signal) {
   });
 }
 
+// Coalesce only the cold start. Keep connections, abort signals and job
+// submissions independent even when multiple calls first see ENOENT.
+const starting = new Map();
 function start(address) {
+  if (!starting.has(address)) {
+    const launch = startWorker(address).finally(() => starting.delete(address));
+    starting.set(address,launch);
+  }
+  return starting.get(address);
+}
+
+function startWorker(address) {
   return new Promise((resolve, reject) => {
     const child = fork(new URL("./session-worker.mjs", import.meta.url), [address], {
       detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: []
@@ -54,7 +65,11 @@ function start(address) {
       clearTimeout(timer);
       child.unref();
       if (status === "ready" || status === "busy") resolve(status);
-      else reject(new Error("Cannot start Antigravity session."));
+      else {
+        const code = status && typeof status === "object" && "code" in status && status.code;
+        const detail = typeof code === "string" && /^E[A-Z0-9_]+$/.test(code) ? " (" + code + ")" : "";
+        reject(new Error("Cannot start Antigravity session" + detail + "."));
+      }
     });
   });
 }
@@ -102,8 +117,8 @@ async function open(signal) {
   throw new Error("Antigravity session unavailable. Check the private socket at " + file + ". No request was retried.");
 }
 
-async function request(name, args, signal) {
-  // Pin the requested scope before even a cold worker can delay discovery.
+// Pin the requested scope before reading a prompt or starting a cold worker.
+export function pinRequestScope(name, args) {
   if (!path.isAbsolute(args.cwd)) throw new Error("Expected an absolute workspace directory.");
   let expected;
   try {
@@ -113,10 +128,11 @@ async function request(name, args, signal) {
     if (!args.jobId || !["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
     expected = { missing:true, parentScope:survivingLocation(args.cwd).scope };
   }
-  if (name === "antigravity_review" || name === "antigravity_adversarial_review") {
-    return exchange({ name, args, expected: { ...expected, boundary: checkoutBoundary(expected.root) } }, signal);
+  if (name === "antigravity_review" || name === "antigravity_adversarial_review" ||
+      (name === "antigravity_task" && args.readWorkspace)) {
+    return { ...expected, boundary: checkoutBoundary(expected.root) };
   }
-  return exchange({ name, args, expected }, signal);
+  return expected;
 }
 
 export function dispatchStop(route, root, sessionId, turnId, signal) {
@@ -165,10 +181,10 @@ async function exchange(envelope, signal, address = undefined) {
   }
 }
 
-export async function dispatch(name, args, signal) {
+export async function dispatch(name, args, signal, expected = undefined) {
   const approval = name === "antigravity_setup" && args.reviewGate === "approve";
   if (process.platform === "win32" || (!args.sessionId && !approval) || process.env.ANTIGRAVITY_AUDIT_ACTIVE) {
-    return runTool(name, args, signal);
+    return runTool(name, args, signal, expected);
   }
-  return request(name, args, signal);
+  return exchange({ name, args, expected:expected ?? pinRequestScope(name,args) }, signal);
 }

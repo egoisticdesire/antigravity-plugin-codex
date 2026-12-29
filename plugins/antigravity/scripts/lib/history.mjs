@@ -4,7 +4,8 @@ import { reviewGate } from "./gate.mjs";
 import { claimConversation, conversationBusy, fullResult, historyScope, jobOrigin, observedOrder, recoverJob, savedJobs, saveJob } from "./journal.mjs";
 
 const jobs = new Map();
-const maxJobs = 64;
+const finishedIds = new Set();
+const maxFinishedJobs = 64;
 const recentLimit = 10;
 let finishOrder = 0;
 
@@ -34,11 +35,6 @@ export function recordJob(job, previous = undefined, requestedId = undefined) {
       throw error;
     }
   }
-  // The concurrency cap is lower than the history cap, so a terminal job exists.
-  if (jobs.size >= maxJobs) {
-    const oldest = [...jobs.values()].filter(item => item.order).sort((a, b) => a.order - b.order)[0];
-    jobs.delete(oldest.jobId);
-  }
   jobs.set(job.jobId, job);
 }
 
@@ -51,6 +47,13 @@ export function finish(job, status) {
   finishOrder = job.order;
   try { job.claim?.release(); }
   catch { job.historyWarning = "Could not release the saved conversation claim."; }
+  // Only terminal jobs consume history capacity, in actual completion order.
+  finishedIds.add(job.jobId);
+  if (finishedIds.size > maxFinishedJobs) {
+    const oldest = finishedIds.values().next().value;
+    finishedIds.delete(oldest);
+    jobs.delete(oldest);
+  }
 }
 
 function visible(job, root, cwd) {
@@ -80,7 +83,7 @@ export function resumeCandidate(root, sessionId, id = undefined, cwd = root.root
   // A redirected launch must neither expose its ID nor fall back to an
   // older discussion while a newer consultation is still running.
   if (id === undefined && all.some(job => runningTask(job) && !visible(job, root, cwd))) return;
-  const completed = all.filter(job => job.kind !== "stop_review" && job.status === "completed");
+  const completed = all.filter(job => job.kind !== "stop_review" && job.resumable !== false && job.status === "completed");
   const target = id ?? latestFinished(completed.filter(job => job.kind === "task" && !job.excerptReview))?.result.conversationId;
   if (!target) return;
   const latest = latestFinished(completed.filter(job => job.result.conversationId === target));
@@ -88,12 +91,20 @@ export function resumeCandidate(root, sessionId, id = undefined, cwd = root.root
 }
 
 function runningTask(job) {
+  // One-off tasks still block implicit routing until they finish.
   return job.status === "running" && job.kind === "task" && !job.excerptReview;
 }
 
 export function activeTask(root, sessionId, cwd = root.root, items = undefined) {
   const local = items ?? scopedJobs(historyScope(root), sessionId, "", true);
   return local.find(job => runningTask(job) && visible(job, root, cwd));
+}
+
+function continuation(conversationId) {
+  if (!conversationId) return {};
+  // Never turn arbitrary CLI output into a shell command.
+  const safe = typeof conversationId === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(conversationId);
+  return { threadId: conversationId, ...(safe ? { resumeCommand: "agy --conversation " + conversationId } : {}) };
 }
 
 export function candidateInfo(root, sessionId, cwd = root.root, items = undefined) {
@@ -103,7 +114,7 @@ export function candidateInfo(root, sessionId, cwd = root.root, items = undefine
   if (!candidate) return null;
   const { conversationId } = candidate.result;
   return {
-    jobId: candidate.jobId, conversationId, ...candidate.profile,
+    jobId: candidate.jobId, conversationId, ...continuation(conversationId), ...candidate.profile,
     busy: activeJobs().some(job => job.conversationId === conversationId) || conversationBusy(candidate)
   };
 }
@@ -121,6 +132,9 @@ export function report(job, includeResult = false, lookupCwd = job.originalCwd) 
   const followUps = lookupCwd === null ? [] : next.map(command => "$antigravity:" + command + " " + jobId + location + suffix);
   const conversationId = status === "completed" && kind !== "stop_review" ? job.result?.conversationId : undefined;
   return { jobId, cwd, followUpCwd:lookupCwd, sessionId: job.sessionId, conversationId, status, kind, purpose, phase, summary, followUps, startedAt, finishedAt, elapsedMs, digest, ...profile, error,
+    ...(job.resumable === false ? { resumable: false } : continuation(conversationId)),
+    ...(running && job.activity ? { activity: job.activity } : {}),
+    ...(job.cleanupWarning ? {cleanupWarning:job.cleanupWarning} : {}),
     ...(job.historyWarning ? {historyWarning:job.historyWarning} : {}),
     ...(includeResult ? fullResult(job) : {}) };
 }
@@ -147,21 +161,47 @@ export function settledReport(job, includeResult, lookupCwd = job.originalCwd) {
   return report(job,includeResult,null);
 }
 
+// A promise cannot unsubscribe a timed-out poll. Attach once to each job
+// and keep only callers that are still waiting for its completion.
+const subscribers = new WeakMap();
+function completionListeners(done) {
+  let listeners = subscribers.get(done);
+  if (!listeners) {
+    listeners = new Set();
+    subscribers.set(done, listeners);
+    const notify = error => {
+      subscribers.delete(done);
+      for (const listener of listeners) listener(error);
+      listeners.clear();
+    };
+    done.then(() => notify(undefined), notify);
+  }
+  return listeners;
+}
+
 async function waitFor(items, timeout, signal) {
   const running = items.filter(job => job.status === "running");
   if (!timeout || !running.length) return;
   signal.throwIfAborted();
+  const subscriptions = running.map(job => completionListeners(job.done));
   let timer;
   let abort;
-  const deadline = new Promise(resolve => {
-    timer = setTimeout(resolve, timeout);
-    abort = () => resolve(undefined);
-    signal.addEventListener("abort", abort, { once: true });
-  });
+  let complete;
   try {
-    await Promise.race([Promise.all(running.map(job => job.done)), deadline]);
+    await new Promise((resolve, reject) => {
+      let remaining = subscriptions.length;
+      complete = error => {
+        if (error) reject(error);
+        else if (--remaining === 0) resolve(undefined);
+      };
+      for (const listeners of subscriptions) listeners.add(complete);
+      abort = () => resolve(undefined);
+      timer = setTimeout(abort, timeout);
+      signal.addEventListener("abort", abort, { once:true });
+    });
     signal.throwIfAborted();
   } finally {
+    for (const listeners of subscriptions) listeners.delete(complete);
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
   }

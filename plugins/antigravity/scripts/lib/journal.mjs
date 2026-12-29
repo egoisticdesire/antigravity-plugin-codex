@@ -152,10 +152,10 @@ export function saveJob(job, known = undefined) {
   const directory = storage(job.scope, job.sessionId, true);
   job.order = observedOrder(job,known,job.order - 1,directory) + 1;
   const temporary = path.join(directory, "." + randomUUID());
-  const { jobId, workspace, scope, originalCwd, sessionId, profile, kind, purpose, excerptReview,
+  const { jobId, workspace, scope, originalCwd, sessionId, profile, kind, purpose, excerptReview, resumable,
     startedAt, finishedAt, order, status, digest, summary, error, result } = job;
-  const metadata = { jobId, workspace, scope, originalCwd, sessionId, profile, kind, purpose, excerptReview,
-    startedAt, finishedAt, order, status, digest, summary, error,
+  const metadata = { jobId, workspace, scope, originalCwd, sessionId, profile, kind, purpose, excerptReview, resumable,
+    startedAt, finishedAt, order, status, digest, summary, error, cleanupWarning:job.cleanupWarning,
     result:result && {conversationId:result.conversationId, projectId:result.projectId, titleApplied:result.titleApplied} };
   fs.mkdirSync(temporary, {mode:privateDirectory});
   try {

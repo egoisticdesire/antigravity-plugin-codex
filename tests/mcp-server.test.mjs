@@ -127,6 +127,27 @@ for (const selection of [{}, {effort:"low"}, {model:"gemini-4-neon-low"}, {model
   });
 }
 
+test("a competing Unix socket bind can report EEXIST before session startup", integration, async t => {
+  const scratch = makeTempDir();
+  const preload = path.join(scratch,"bind.mjs");
+  const marker = path.join(scratch,"bind");
+  const receipt = path.join(scratch,"receipt");
+  fs.writeFileSync(preload,`import net from "node:net";
+    import fs from "node:fs";
+    if (process.argv[1]?.endsWith("session-worker.mjs") && !fs.existsSync(process.env.BIND_MARKER)) {
+      net.Server.prototype.listen = function () {
+        fs.writeFileSync(process.env.BIND_MARKER,"busy");
+        process.nextTick(() => this.emit("error",Object.assign(new Error("busy"),{code:"EEXIST",syscall:"listen"})));
+        return this;
+      };
+    }`);
+  const {cwd,call} = client(t,{NODE_OPTIONS:'--import="' + preload + '"',BIND_MARKER:marker,RECEIPT:receipt});
+  const result = await call("task",{cwd,sessionId:"named",prompt:"once",background:false});
+  assert.equal(result.status,"completed");
+  assert.equal(fs.readFileSync(marker,"utf8"),"busy");
+  assert.equal(fs.readFileSync(receipt,"utf8"),"received\n");
+});
+
 test("review preserves whitespace and accepts marker-like text in untracked documents", integration, async t => {
   const {cwd, call} = client(t);
   fs.writeFileSync(path.join(cwd, "notes.md"), "## Dirty Submodules\n(skipped: example)\nline  \n\n");

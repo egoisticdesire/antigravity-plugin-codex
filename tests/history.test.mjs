@@ -18,13 +18,52 @@ test("history evicts the oldest completion even if the first job finished last",
     return job;
   }
   const first = launch("long");
-  for (let i = 0; i < 63; i++) finish(launch("short-" + i), "completed");
+  for (let i = 0; i < 64; i++) finish(launch("short-" + i), "completed");
   finish(first, "completed");
   launch("next");
   assert.equal(resumeCandidate(workspace).jobId, first.jobId);
   const poll = args => inspect("antigravity_result", { cwd: workspace.root, ...args }, new AbortController().signal);
   assert.equal((await poll({})).jobId, first.jobId);
   await assert.rejects(poll({ jobId: "short-0" }), /Unknown job/);
+});
+
+test("active jobs never evict each other or the first result of a large batch", async () => {
+  const workspace = directoryIdentity(makeTempDir());
+  const batch = Array.from({length:66}, () => ({
+    jobId:randomUUID(),workspace,originalCwd:workspace.root,kind:"task",status:"running"
+  }));
+  for (const job of batch) recordJob(job);
+  finish(batch[0],"completed");
+  const args = {cwd:workspace.root};
+  const status = await inspect("antigravity_status",args,new AbortController().signal);
+  assert.equal(status.active,batch.length-1);
+  assert.equal(status.total,batch.length);
+  assert.equal(status.jobs.at(-1).jobId,batch[0].jobId);
+  for (const job of batch.slice(1)) finish(job,"cancelled");
+  const retained = await inspect("antigravity_status",{...args,all:true},new AbortController().signal);
+  assert.equal(retained.total,64);
+});
+
+test("timed out and aborted polls share one subscription to an unfinished job", async t => {
+  const workspace = directoryIdentity(makeTempDir());
+  let complete;
+  const done = new Promise(resolve => { complete = resolve; });
+  const then = t.mock.method(done, "then");
+  const job = {jobId:randomUUID(),workspace,originalCwd:workspace.root,kind:"task",status:"running",done};
+  recordJob(job);
+  const poll = (signal, timeoutMs) => inspect("antigravity_status",
+    {cwd:workspace.root,jobId:job.jobId,wait:true,timeoutMs},signal);
+  const signal = new AbortController().signal;
+  const stop = new AbortController();
+  const cancelled = poll(stop.signal,1000);
+  stop.abort();
+  await assert.rejects(cancelled,{name:"AbortError"});
+  for (let i = 0; i < 5; i++) assert.equal((await poll(signal,1)).status,"running");
+  const waiting = [poll(signal,1000),poll(signal,1000)];
+  finish(job,"cancelled");
+  complete();
+  for (const result of await Promise.all(waiting)) assert.equal(result.status,"cancelled");
+  assert.ok(then.mock.callCount() <= 1, "one completion listener per job");
 });
 
 test("named lookups cannot switch workspaces during connection", async () => {

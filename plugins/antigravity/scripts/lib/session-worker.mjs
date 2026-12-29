@@ -64,8 +64,8 @@ const server = net.createServer(socket => {
         if (!definition || !expected || (!approvedSetup && (!args?.sessionId || name === "antigravity_setup"))) {
           throw new Error("Invalid session request.");
         }
-        validateToolArguments(definition, args);
-        const value = await runTool(name, args, controller.signal, expected, address);
+        const options = validateToolArguments(definition, args);
+        const value = await runTool(name, options, controller.signal, expected, address);
         response = { value };
         if (["antigravity_task", "antigravity_review", "antigravity_adversarial_review"].includes(name)) {
           const job = activeJobs().find(item => item.jobId === value.jobId);
@@ -101,7 +101,12 @@ function notify(status) {
     if (process.connected) process.disconnect();
   });
 }
-server.on("error", error => notify(/** @type {NodeJS.ErrnoException} */ (error).code === "EADDRINUSE" ? "busy" : "error"));
+server.on("error", error => {
+  // Concurrent Unix binds can return EEXIST on macOS. The client will
+  // reconnect to the winning worker before sending any request.
+  const {code} = /** @type {NodeJS.ErrnoException} */ (error);
+  notify(code === "EADDRINUSE" || code === "EEXIST" ? "busy" : {code});
+});
 server.listen(address, () => {
   notify("ready");
   checkIdle();
