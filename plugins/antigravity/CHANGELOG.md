@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- Let Antigravity read repository text and large Git changes on demand from a private copy. Keep snapshot-only reviews and approved Stop checks limited to the selected diff.
+- Add a terminal companion that shares jobs, conversation IDs, progress and cancellation with the MCP server.
+- Remove the four-job cap and the 15-minute deadline for manual reviews and tasks.
+- Support read-only workspace consultations and patch proposals. Keep excerpts and handoffs separate from workspace access.
+- Report CLI version and sign-in state during setup. Retain the CLI defaults unless a profile is requested.
+- Distinguish rejected model selections from exhausted quota before the first turn.
+- Protect active jobs and scoped continuations across concurrent launches and checkout changes.
+
 ## 1.2.0
 
 - Discover model profiles with `agy models` and keep CLI defaults unless explicitly overridden.
