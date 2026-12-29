@@ -4,6 +4,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { cliEnvironment } from "./fs.mjs";
 
 const prefix = "Antigravity Companion Task";
 const excerptLimit = 56;
@@ -18,23 +19,46 @@ export function companionTitle(text) {
   return excerpt ? prefix + ": " + excerpt : prefix;
 }
 
+const projectsFolder = () => path.join(os.homedir(), ".gemini", "config", "projects");
+const projectFile = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.json$/;
+
+/** Include every local project root, even siblings of the selected checkout. */
+export function projectFolders(id, directory = projectsFolder()) {
+  if (!id) return [];
+  if (!projectFile.test(id + ".json")) throw new Error("Invalid Antigravity project ID.");
+  const file = path.join(directory,id + ".json");
+  if (!fs.lstatSync(file).isFile()) throw new Error("Invalid project configuration.");
+  const project = JSON.parse(fs.readFileSync(file,"utf8"));
+  if (project.id !== id || !Array.isArray(project.projectResources?.resources)) {
+    throw new Error("Cannot identify Antigravity project folders.");
+  }
+  const folders = new Set();
+  for (const resource of project.projectResources.resources) {
+    for (const uri of [resource?.gitFolder?.folderUri,resource?.folderUri]) {
+      if (typeof uri !== "string" || !uri.startsWith("file:///")) continue;
+      const local = fileURLToPath(uri);
+      folders.add(local);
+      try { folders.add(fs.realpathSync.native(local)); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+    }
+  }
+  return [...folders];
+}
+
 /** Match local resources only. A tie must not attach a conversation to an arbitrary project. */
-export function projectFor(workspace, directory = path.join(os.homedir(), ".gemini", "config", "projects")) {
+export function projectFor(workspace, directory = projectsFolder()) {
   let entries;
   try { entries = fs.readdirSync(directory, {withFileTypes:true}); }
   catch { return undefined; }
   const matches = new Set();
   let depth = -1;
   for (const entry of entries) {
-    if (!entry.isFile() || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.json$/.test(entry.name)) continue;
+    if (!entry.isFile() || !projectFile.test(entry.name)) continue;
     try {
-      const {id, projectResources} = JSON.parse(fs.readFileSync(path.join(directory, entry.name), "utf8"));
-      if (typeof id !== "string" || entry.name !== id + ".json" || !Array.isArray(projectResources?.resources)) continue;
-      for (const resource of projectResources.resources) {
-        const uri = resource?.gitFolder?.folderUri ?? resource?.folderUri;
-        if (typeof uri !== "string" || !uri.startsWith("file:///")) continue;
+      const id = entry.name.slice(0,-".json".length);
+      for (const local of projectFolders(id,directory)) {
         let folder;
-        try { folder = fs.realpathSync.native(fileURLToPath(uri)); }
+        try { folder = fs.realpathSync.native(local); }
         catch { continue; }
         const relative = path.relative(folder, workspace);
         if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) continue;
@@ -86,7 +110,7 @@ export async function prepareConversation({executable, cwd, projectId, title, se
   const confirmation = "Conversation renamed to: " + title;
   return await new Promise(resolve => {
     const child = spawn(command, argv, {cwd, detached:true, stdio:["pipe","pipe","pipe"],
-      env:{...process.env, PWD:cwd, TERM:"xterm-256color", SHELL:"/bin/sh", ANTIGRAVITY_AUDIT_ACTIVE:"1",
+      env:{...cliEnvironment(cwd), TERM:"xterm-256color", SHELL:"/bin/sh",
         AGY_BINARY:executable, AGY_SETTINGS:settings, AGY_PROJECT:projectId ?? ""}});
     let phase = "opening";
     let output = "";

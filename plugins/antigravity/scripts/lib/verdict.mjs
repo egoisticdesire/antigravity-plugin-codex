@@ -4,6 +4,9 @@ const text = value => typeof value === "string" && value.trim().length > 0;
 
 export const adversarialInstructions = [
   "Adversarial review. Challenge assumptions, rollback, retries, races and failure paths.",
+  "Question the chosen design and trade-offs. Trace realistic inputs through partial completion, stale state, boundary conditions, data loss and recovery.",
+  "Give particular weight to the supplied focus while covering other material risks in scope. Ground every claim in the provided evidence. Identify inferences, calibrate confidence and never invent paths or lines.",
+  "Summarize whether to ship and why. Prefer one defensible issue to a list of weak possibilities. Check that every finding is actionable at its stated location.",
   "Report only material risks worth blocking on, with concrete evidence and a realistic failure path. Exclude style, trivial cleanup and speculation. Return only one JSON object, without fences or commentary.",
   "Use verdict (approve with no findings, needs-attention otherwise), summary (nonempty string), findings (array) and next_steps (array of nonempty strings).",
   "Each finding requires severity (" + severities.join(", ") + "), title, body with trigger and impact, file, line_start and line_end (positive integers in order), confidence (number from 0 to 1) and recommendation (string).",

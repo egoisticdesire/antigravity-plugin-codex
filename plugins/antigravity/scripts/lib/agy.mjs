@@ -1,7 +1,7 @@
-import { prepareConversation } from "./conversations.mjs";
+import { prepareConversation, projectFolders } from "./conversations.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
+import { cliEnvironment, scratchParent } from "./fs.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { terminateProcessTree } from "./process.mjs";
@@ -9,14 +9,71 @@ import { cliPath } from "./profiles.mjs";
 import { fileURLToPath } from "node:url";
 
 const reviewSchema = fileURLToPath(new URL("../../schemas/review-output.schema.json", import.meta.url));
-const timeoutMinutes = 15;
-const timeoutMs = timeoutMinutes * 60_000;
+const setupTimeoutMs = 15 * 60_000;
 const maxStreamBytes = 16 * 1024 * 1024;
 const settings = {
+  agentMode: "",
+  toolPermission: "request-review",
   permissions: {
     deny: ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]
   }
 };
+
+// Slash expansion is disabled for untrusted prompts. agy can ignore plan
+// mode in that configuration, so keep explicit restrictions on every turn.
+function workspaceSettings(cwd, repository, projectId) {
+  const deny = settings.permissions.deny.filter(action => action !== "read_file(*)");
+  for (const root of new Set([repository,...projectFolders(projectId)])) {
+    const relative = path.relative(root,cwd);
+    if (!(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative))) {
+      throw new Error("Select a temporary directory outside the Antigravity project.");
+    }
+    deny.push("read_file(" + root + ")");
+  }
+  return {...settings,permissions:{allow:["read_file(" + cwd + ")"],deny}};
+}
+
+const readers = new Set(["read_file","view_file","grep_search","grep","list_dir","list_directory","find_by_name","glob"]);
+function inspectRead(step, cwd, conversation) {
+  const {tool_info:info,tool_name:name,state} = step;
+  if (step.conversation_id !== conversation || !readers.has(name) || (info?.name && info.name !== name)) {
+    throw new Error("Unexpected tool or session during read-only review.");
+  }
+  const params = info?.parameters;
+  if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("Invalid review tool input.");
+  const paths = [];
+  for (const [key,value] of Object.entries(params)) {
+    const values = Array.isArray(value) ? value : [value];
+    if (/^(?:(?:absolute|file|search|directory|dir|root|base|target)_?paths?|paths?|search_?dir(?:ectory)?|directory|dir|target_?file|root|cwd)$/i.test(key)) {
+      paths.push(...values);
+    } else if (/^(?:glob|include|exclude)(?:_?pattern)?s?$/i.test(key) ||
+        (/^patterns?$/i.test(key) && (name === "glob" || name === "find_by_name"))) {
+      for (const pattern of values) {
+        // Allow extension lists such as *.{js,ts}. Other brace expressions
+        // could introduce new path components after expansion.
+        const simple = typeof pattern === "string" && pattern.replace(/\{[\w-]+(?:,[\w-]+)+\}/g,"ext");
+        if (!simple || /[{}]/.test(simple) || /(?:^|[!,(|])(?:[\\/]|[a-z]:|~)/i.test(simple) ||
+            /(?:^|[\\/!,(|])\.\.(?:[\\/),|]|$)/.test(simple)) {
+          throw new Error("Unsafe file search pattern during review.");
+        }
+      }
+    }
+  }
+  const fileRead = name === "read_file" || name === "view_file";
+  if (!paths.length && name !== "glob" && name !== "grep") throw new Error("Unscoped file read during review.");
+  let changes = false;
+  for (const value of paths) {
+    if (typeof value !== "string" || !value || value.startsWith("~") || value.split(/[\\/]/).includes("..")) {
+      throw new Error("Invalid file path during review.");
+    }
+    const relative = path.relative(cwd,path.resolve(cwd,value));
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+      throw new Error("Read outside the private review directory.");
+    }
+    if (fileRead && relative === "changes.txt" && state === "DONE" && !info.error) changes = true;
+  }
+  return changes;
+}
 
 /** Only expose known diagnostics, never the CLI's free-form error text. */
 export class AntigravityLimitError extends Error {}
@@ -34,14 +91,13 @@ function checkLimit(reply, expectedId) {
 }
 
 /** Start an isolated CLI process with per-session tool restrictions. */
-export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, thread = undefined, structured = false, signal, onReady = () => {} }) {
+export async function runAgy({ executable = cliPath(), prompt, profile, conversationId, thread = undefined, workspace = undefined, structured = false, signal, onReady = () => {}, onStep = (_stage) => {} }) {
   signal.throwIfAborted();
   if (process.env.ANTIGRAVITY_AUDIT_ACTIVE) throw new Error("Nested delegation is disabled.");
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-audit-"));
+  const cwd = workspace?.directory ?? fs.mkdtempSync(path.join(scratchParent(), "antigravity-audit-"));
   try {
     const args = [
       "--no-server", "--mode", "plan", "--disable-slash-commands",
-      "--settings", JSON.stringify(settings),
       "--input-format", "stream-json", "--output-format", "stream-json"
     ];
     if (profile.model) args.push("--model", profile.model);
@@ -49,6 +105,8 @@ export async function runAgy({ executable = cliPath(), prompt, profile, conversa
 
     if (structured) args.push("--json-schema", reviewSchema);
     if (thread?.projectId) args.push("--project", thread.projectId);
+    const activeSettings = () => workspace ? workspaceSettings(cwd,workspace.repository,thread?.projectId) : settings;
+    let sessionSettings = activeSettings();
     let named = thread?.named;
     if (thread && !conversationId) {
       conversationId = await prepareConversation({
@@ -57,29 +115,34 @@ export async function runAgy({ executable = cliPath(), prompt, profile, conversa
       });
       signal.throwIfAborted();
       named = Boolean(conversationId);
+      // The project may have acquired more folders while the terminal was open.
+      if (workspace) sessionSettings = activeSettings();
     }
     if (conversationId) args.push("--conversation", conversationId);
+    args.push("--settings",JSON.stringify(sessionSettings));
     const child = spawn(executable, args, {
       cwd, detached: process.platform !== "win32", windowsHide: true,
-      env: { ...process.env, PWD: cwd, ANTIGRAVITY_AUDIT_ACTIVE: "1" },
+      env: cliEnvironment(cwd),
       stdio: ["pipe", "pipe", "ignore"]
     });
-    const response = await exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady });
+    const response = await exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady, onStep, workspace });
     if (thread) return { ...response, projectId:thread.projectId, taskTitle:thread.title,
       conversationTitle:named ? thread.title : undefined, titleApplied:named };
     return response;
   } finally {
-    fs.rmSync(cwd, { recursive: true, force: true });
+    if (!workspace) fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
 
 /** Validate init before sending the prompt. An empty input checks startup only. */
-function exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady }) {
+function exchange(child, { cwd, prompt, profile, conversationId, structured, signal, onReady, onStep, workspace }) {
   return new Promise((resolve, reject) => {
     let id;
     let result;
     let failure;
     let bytes = 0;
+    let readChanges = false;
+    let reads = 0;
     function fail(error) {
       if (failure) return;
       failure = error;
@@ -97,7 +160,10 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
     }
     const abort = () => fail(new Error("Audit cancelled."));
     signal.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => fail(new Error("Antigravity exceeded the " + timeoutMinutes + "-minute plugin timeout.")), timeoutMs);
+    // Only the empty setup probe has a deadline. Stop supplies its own signal.
+    const timer = prompt == null
+      ? setTimeout(() => fail(new Error("Antigravity setup timed out.")), setupTimeoutMs)
+      : undefined;
     child.once("error", fail);
     child.stdin.on("error", fail);
     child.stdout.on("error", fail);
@@ -130,8 +196,18 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
           child.stdin.end(prompt ? JSON.stringify(message) + "\n" : "");
           return;
         }
-        if (event.event === "init" || event.step_update?.subagent_info || event.step_update?.step_type === "tool") {
+        if (event.event === "init" || event.step_update?.subagent_info || (!workspace && event.step_update?.step_type === "tool")) {
           throw new Error("Unexpected session, tool use or delegation during snapshot audit.");
+        }
+        if (event.step_update?.step_type === "tool") {
+          if (inspectRead(event.step_update,cwd,id)) readChanges = true;
+          if (event.step_update.state === "DONE" && !event.step_update.tool_info?.error) reads++;
+          onStep("reading");
+        }
+        // Never forward CLI text, partial output or diagnostics as progress.
+        if (event.event === "step_update" && !result && event.step_update?.conversation_id === id) {
+          if (event.step_update.step_type === "user_input") onStep("input");
+          if (event.step_update.step_type === "agent_response") onStep("response");
         }
         if (event.event === "result") {
           const reply = event.result;
@@ -143,7 +219,10 @@ function exchange(child, { cwd, prompt, profile, conversationId, structured, sig
               typeof response !== "string" || !response.trim()) {
             throw new Error("Invalid or unsuccessful Antigravity result.");
           }
-          result = { conversationId: id, response };
+          if (workspace?.inputMode === "self-collect" && !readChanges) {
+            throw new Error("Incomplete review. Antigravity did not read the Git changes.");
+          }
+          result = { conversationId: id, response, ...(workspace ? {inputMode:workspace.inputMode,reads,contextFiles:workspace.contextFiles,excluded:workspace.excluded} : {}) };
         }
       } catch (error) {
         fail(error instanceof SyntaxError ? new Error("Invalid Antigravity JSON.") : error);

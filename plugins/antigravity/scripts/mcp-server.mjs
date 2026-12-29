@@ -4,8 +4,9 @@
 import fs from "node:fs";
 import process from "node:process";
 import { stopJobs } from "./lib/jobs.mjs";
-import { definitions as TOOL_DEFINITIONS, validateToolArguments } from "./lib/requests.mjs";
+import { definitions as TOOL_DEFINITIONS, progressIntervalMs, validateToolArguments } from "./lib/requests.mjs";
 import { dispatch } from "./lib/session.mjs";
+import { prepareGitEnvironment } from "./lib/git.mjs";
 
 const PLUGIN_MANIFEST_URL = new URL("../.codex-plugin/plugin.json", import.meta.url);
 const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"));
@@ -13,7 +14,6 @@ const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(PLUGIN_MANIFEST_URL, "utf8"))
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([DEFAULT_PROTOCOL_VERSION, "2024-11-05"]);
 const SERVER_NAME = "antigravity";
-const PROGRESS_HEARTBEAT_INTERVAL_MS = 15_000;
 const JSONRPC_PARSE_ERROR = -32700;
 const JSONRPC_INVALID_REQUEST = -32600;
 const JSONRPC_METHOD_NOT_FOUND = -32601;
@@ -71,7 +71,7 @@ function createMcpProgressSession(progressToken) {
 
   const timer = setInterval(() => {
     sendProgress("Antigravity audit in progress...");
-  }, PROGRESS_HEARTBEAT_INTERVAL_MS);
+  }, progressIntervalMs);
   timer.unref?.();
 
   return {
@@ -412,9 +412,5 @@ function startServer() {
   });
 }
 
-// Ignore Git hook overrides that could redirect the review to another repository.
-for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
-  delete process.env[key];
-}
-process.env.GIT_OPTIONAL_LOCKS = "0";
+prepareGitEnvironment();
 startServer();

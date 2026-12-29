@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
@@ -66,8 +67,20 @@ if (!args.includes("--input-format")) {
 }
 assert.ok(args.includes("--no-server") && args.includes("--disable-slash-commands"));
 assert.ok(!args.includes("--dangerously-skip-permissions"));
-const deny = JSON.parse(flag("--settings")).permissions.deny;
-for (const action of ["command", "read_file", "write_file", "mcp"]) assert.ok(deny.includes(action + "(*)"));
+const settings = JSON.parse(flag("--settings"));
+assert.equal(settings.agentMode,"");
+assert.equal(settings.toolPermission,"request-review");
+const {allow,deny} = settings.permissions;
+const browse = !deny.includes("read_file(*)");
+if (browse) {
+  assert.deepEqual(allow,["read_file(" + process.cwd() + ")"]);
+  assert.ok(deny.some(item => item.startsWith("read_file(")));
+  for (const folder of JSON.parse(process.env.EXPECT_DENIED_ROOTS ?? "[]")) {
+    assert.ok(deny.includes("read_file(" + folder + ")"));
+  }
+  assert.ok(fs.existsSync("files.txt"));
+}
+for (const action of ["command","write_file","mcp","read_url","execute_url","download_url"]) assert.ok(deny.includes(action + "(*)"));
 if (process.env.EXPECT_SELECTION) {
   assert.deepEqual([model, effort], JSON.parse(process.env.EXPECT_SELECTION));
 }
@@ -80,7 +93,26 @@ emit({event:"init",conversation_id:id,init:{
   model: process.env.WRONG_MODEL || model, cwd: process.cwd(), permission_mode:"request-review"
 }});
 for await (const line of createInterface({input:process.stdin})) {
-  const input = JSON.parse(line).message.content;
+  let input = JSON.parse(line).message.content;
+  if (browse) {
+    assert.match(input,/built-in file viewing/);
+    assert.equal(fs.existsSync("changes.txt"), !input.includes("Only the current working files are available."));
+    if (process.env.DIRECTORY_LOG) fs.writeFileSync(process.env.DIRECTORY_LOG,process.cwd());
+    const read = file => {
+      const tool_name = process.env.READ_TOOL ?? "read_file";
+      const parameters = process.env.READ_ARGS ? JSON.parse(process.env.READ_ARGS) : {Path:path.resolve(process.env.READ_PATH ?? file)};
+      const tool_info = {name:tool_name,parameters};
+      for (const state of ["ACTIVE","DONE"]) emit({event:"step_update",step_update:{
+        step_type:"tool",tool_name,tool_info,state,conversation_id:id
+      }});
+      return fs.readFileSync(file,"utf8");
+    };
+    if (input.includes("The diff is not inline.") && !process.env.SKIP_DIFF) input += "\n" + read("changes.txt");
+    if (process.env.READ_CONTEXT) {
+      const files = JSON.parse(process.env.READ_CONTEXT);
+      input += "\n" + JSON.stringify({list:read("files.txt"),files:files.map(file => read("repo/" + file))});
+    }
+  } else assert.ok(!fs.existsSync("changes.txt"));
   if (input.includes("Adversarial review. Challenge assumptions")) {
     const schema = JSON.parse(fs.readFileSync(flag("--json-schema"), "utf8"));
     assert.deepEqual(schema.required, ["verdict","summary","findings","next_steps"]);
@@ -92,6 +124,13 @@ for await (const line of createInterface({input:process.stdin})) {
     assert.match(input, /approved change/);
   }
   if (process.env.RECEIPT) fs.appendFileSync(process.env.RECEIPT, "received\n");
+  if (process.env.STREAM_PROGRESS) {
+    emit({event:"step_update",step_update:{conversation_id:randomUUID(),step_type:"user_input"}});
+    emit({event:"step_update",step_update:{conversation_id:id,step_type:"unknown"}});
+    emit({event:"step_update",step_update:{conversation_id:id,step_type:"user_input",state:"DONE",text_delta:input}});
+    emit({event:"step_update",step_update:{conversation_id:id,step_type:"agent_response",state:"ACTIVE",
+      text_delta:"private partial output",thinking:"private diagnostics"}});
+  }
   const failure = process.env.GATE_VERDICT === "QUOTA" ? {error:"Individual quota reached. Resets in 16m51s."} :
     process.env.FIXTURE_FAILURE && JSON.parse(process.env.FIXTURE_FAILURE);
   if (failure) {

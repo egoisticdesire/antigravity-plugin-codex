@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { resolveTrustedCommand } from "../plugins/antigravity/scripts/lib/process.mjs";
@@ -90,6 +91,48 @@ test("setup checks login and version without printing private metadata or consum
   assert.equal(fs.existsSync(receipt),false);
 });
 
+test("source MCP flags share session, permissions and conversation checks", integration, async t => {
+  const home = makeTempDir();
+  const receipt = path.join(home, "receipt");
+  const {cwd, call} = client(t, {HOME:home, RECEIPT:receipt});
+  assert.equal((await call("setup",{cwd,enableReviewGate:true})).reviewGate,true);
+  assert.equal((await call("setup",{cwd,disableReviewGate:true})).reviewGate,false);
+  const scope = {cwd,sessionId:"original",background:false};
+  const task = extra => call("task",{...scope,...extra});
+  const first = await task({fresh:true,write:false,prompt:"first"});
+  assert.equal(first.purpose,"consult");
+  assert.equal(first.threadId,first.conversationId);
+  assert.equal(first.resumeCommand,"agy --conversation " + first.conversationId);
+  const candidate = await call("resume_candidate",{cwd,sessionId:scope.sessionId});
+  assert.equal(candidate.threadId,first.threadId);
+  const next = await task({resumeLast:true});
+  assert.equal(next.conversationId,first.threadId);
+  const patch = await task({threadId:first.threadId,write:true,prompt:"fix"});
+  assert.equal(patch.purpose,"patch");
+  assert.match(patch.response,/minimal unified diff/);
+  const separate = await task({fresh:true,prompt:"second"});
+  assert.notEqual(separate.conversationId,first.threadId);
+  assert.equal((await task({threadId:first.threadId})).conversationId,first.threadId);
+  assert.match(await call("task",{...scope,threadId:first.threadId,sessionId:"other"},true),/Unknown conversation/);
+  assert.equal(fs.readFileSync(receipt,"utf8"),"received\n".repeat(5));
+});
+
+test("conflicting or unsupported source flags never change the gate or invoke the model", integration, async t => {
+  const receipt = path.join(makeTempDir(),"receipt");
+  const {cwd,call} = client(t,{RECEIPT:receipt});
+  for (const options of [{enableReviewGate:true,disableReviewGate:true}, {enableReviewGate:true,reviewGate:"status"},
+    {enableReviewGate:true,threadMode:"archive"}]) {
+    assert.match(await call("setup",{cwd,...options},true),/choose|unsupported/i);
+  }
+  assert.equal((await call("setup",{cwd,reviewGate:"status"})).reviewGate,false);
+  for (const options of [{fresh:true,threadId:"id"}, {fresh:true,resumeLast:true}, {threadId:"one",conversationId:"two"},
+    {resumeLast:true,resume:false}, {write:true,purpose:"consult"}, {write:false,purpose:"patch"},
+    {threadMode:"ephemeral"}, {threadMode:"unread"}, {threadMode:"mark-read"}]) {
+    assert.match(await call("task",{cwd,prompt:"never",...options},true),/choose|unsupported|conflict/i);
+  }
+  assert.equal(fs.existsSync(receipt),false);
+});
+
 test("working tree, branch, and explicit follow-up stay scoped to the selected workspace", integration, async t => {
   const {cwd,call} = client(t);
   const file = path.join(cwd,"app.js");
@@ -135,15 +178,24 @@ test("cancellation leaves parallel jobs intact and failures never return a clean
   }
 });
 
-for (const selection of [{}, {effort:"low"}, {model:"gemini-4-neon-low"}, {model:"gemini-4-neon-xhigh", effort:"xhigh"}]) {
-  test("agy receives only requested overrides " + JSON.stringify(selection), integration, async t => {
-    const {cwd, call} = client(t, {EXPECT_SELECTION:JSON.stringify([selection.model, selection.effort])});
-    const first = await call("task", {cwd, prompt:"first", background:false, ...selection});
-    assert.equal(first.status, "completed");
-    const next = await call("task", {cwd, prompt:"second", background:false, conversationId:first.conversationId});
-    assert.equal(next.status, "completed");
-  });
-}
+test("independent jobs can run past four operations while previews and cancellation remain available", integration, async t => {
+  const {cwd,call} = client(t);
+  const args = {cwd,sessionId:"independent-jobs"};
+  fs.writeFileSync(path.join(cwd,"change.txt"),"change");
+  const launches = await Promise.allSettled(Array.from({length:5},() => call("task",{...args,prompt:"STALL"})));
+  const jobs = launches.filter(job => job.status === "fulfilled").map(job => job.value);
+  try {
+    assert.equal(jobs.length,launches.length,launches.filter(job => job.status === "rejected").map(job => job.reason.message).join("\n"));
+    assert.equal((await call("status",args)).active,5);
+    assert.equal((await call("review",{...args,preview:true})).fileCount,1);
+    const done = await call("task",{...args,prompt:"complete",background:false});
+    assert.equal(done.status,"completed");
+    assert.equal((await call("cancel",{...args,jobId:jobs[0].jobId})).status,"cancelled");
+    assert.equal((await call("status",args)).active,4);
+  } finally {
+    await Promise.all(jobs.map(({jobId}) => call("cancel",{...args,jobId})));
+  }
+});
 
 test("a competing Unix socket bind can report EEXIST before session startup", integration, async t => {
   const scratch = makeTempDir();
@@ -166,6 +218,40 @@ test("a competing Unix socket bind can report EEXIST before session startup", in
   assert.equal(fs.readFileSync(receipt,"utf8"),"received\n");
 });
 
+test("manual turns can finish beyond the former 15-minute deadline", integration, async t => {
+  const {runAgy} = await import("../plugins/antigravity/scripts/lib/agy.mjs");
+  const executable = path.join(makeTempDir(),"agy.mjs");
+  writeExecutable(executable,fs.readFileSync(new URL("./fake-agy.mjs",import.meta.url)));
+  const clock = globalThis.setTimeout;
+  const turnTimers = [];
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args) => {
+    const timer = clock(fn,ms,...args);
+    turnTimers.push({fn,ms,args,timer});
+    return timer;
+  });
+  const result = await runAgy({executable,prompt:"long review",profile:{},signal:new AbortController().signal,
+    onReady() {
+      // Advance the exchange clock after initialization, without sleeping in the test.
+      for (const {fn,ms,args,timer} of turnTimers.slice()) {
+        if (ms >= 15 * 60_000) {
+          clearTimeout(timer);
+          fn(...args);
+        }
+      }
+    }});
+  assert.equal(result.response,"long review");
+});
+
+for (const selection of [{}, {effort:"low"}, {model:"gemini-4-neon-low"}, {model:"gemini-4-neon-xhigh", effort:"xhigh"}]) {
+  test("agy receives only requested overrides " + JSON.stringify(selection), integration, async t => {
+    const {cwd, call} = client(t, {EXPECT_SELECTION:JSON.stringify([selection.model, selection.effort])});
+    const first = await call("task", {cwd, prompt:"first", background:false, ...selection});
+    assert.equal(first.status, "completed");
+    const next = await call("task", {cwd, prompt:"second", background:false, conversationId:first.conversationId});
+    assert.equal(next.status, "completed");
+  });
+}
+
 test("review preserves whitespace and accepts marker-like text in untracked documents", integration, async t => {
   const {cwd, call} = client(t);
   fs.writeFileSync(path.join(cwd, "notes.md"), "## Dirty Submodules\n(skipped: example)\nline  \n\n");
@@ -180,6 +266,482 @@ test("tracked and untracked binary data cannot produce a partial review", integr
   assert.match(await call("review", {cwd}, true), /Incomplete/);
   runGitSetup(["add", "data"], cwd);
   assert.match(await call("review", {cwd}, true), /Incomplete/);
+});
+
+test("both workspace reviews accept a directory replaced by an unstaged file", integration, async t => {
+  const {cwd,call} = client(t,{READ_CONTEXT:'["pkg"]'});
+  const pkg = path.join(cwd,"pkg");
+  fs.mkdirSync(pkg);
+  fs.writeFileSync(path.join(pkg,"old.js"),"old module\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.unlinkSync(path.join(pkg,"old.js"));
+  fs.rmdirSync(pkg);
+  fs.writeFileSync(pkg,"replacement file\n");
+  const snapshot = await call("review",{cwd,preview:true,snapshotOnly:true});
+  assert.match(snapshot.input,/-old module/);
+  assert.match(snapshot.input,/replacement file/);
+  for (const name of ["review","adversarial_review"]) {
+    const preview = await call(name,{cwd,preview:true});
+    assert.equal(preview.fileCount,2);
+    assert.equal(preview.contextFiles,1);
+    assert.match(preview.input,/-old module/);
+    const result = await call(name,{cwd,background:false,snapshotDigest:preview.snapshotDigest});
+    assert.match(result.response,/replacement file/);
+  }
+});
+
+test("workspace previews count unstaged symlink replacements without following them", integration, async t => {
+  const {cwd,call} = client(t);
+  fs.symlinkSync("original",path.join(cwd,"link"));
+  fs.writeFileSync(path.join(cwd,"regular"),"tracked text");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  for (const file of ["link","regular"]) {
+    fs.unlinkSync(path.join(cwd,file));
+    fs.symlinkSync("new-target",path.join(cwd,file));
+  }
+  for (const staged of [false,true]) {
+    if (staged) runGitSetup(["add","."],cwd);
+    const preview = await call("review",{cwd,preview:true});
+    assert.equal(preview.fileCount,2);
+    assert.equal(preview.contextFiles,0);
+    assert.equal(preview.excluded,2);
+  }
+});
+
+test("workspace reviews preserve Git's decoded patch for unstaged encoded text", integration, async t => {
+  const {cwd,call} = client(t);
+  const script = path.join(cwd,"build.ps1");
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"*.ps1 text working-tree-encoding=UTF-16LE\n");
+  fs.writeFileSync(script,"Write-Output 'old'\n","utf16le");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(script,"Write-Output 'updated'\n","utf16le");
+  for (const snapshotOnly of [true,false]) {
+    const preview = await call("review",{cwd,preview:true,snapshotOnly});
+    assert.match(preview.input,/-Write-Output 'old'/);
+    assert.match(preview.input,/\+Write-Output 'updated'/);
+    if (!snapshotOnly) {
+      assert.equal(preview.excluded,1);
+      assert.equal(preview.contextFiles,1);
+    }
+  }
+  runGitSetup(["add","."],cwd);
+  const staged = await call("review",{cwd,preview:true});
+  assert.match(staged.input,/\+Write-Output 'updated'/);
+  assert.equal(staged.contextFiles,2);
+  fs.writeFileSync(script,"binary\0data","utf16le");
+  assert.match(await call("review",{cwd,preview:true},true),/Incomplete/);
+});
+
+test("workspace reviews keep mode-only changes without publishing binary content", integration, async t => {
+  const {cwd,call} = client(t);
+  runGitSetup(["config","core.filemode","true"],cwd);
+  const binary = path.join(cwd,"image.bin");
+  const invalid = path.join(cwd,"legacy.txt");
+  fs.writeFileSync(binary,Buffer.alloc(16384),{mode:0o644});
+  fs.writeFileSync(invalid,Buffer.from([0xff]),{mode:0o644});
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  for (const file of [binary,invalid]) fs.chmodSync(file,0o755);
+  const check = async (args = {}) => {
+    const preview = await call("review",{cwd,preview:true,...args});
+    assert.equal(preview.fileCount,2);
+    assert.equal(preview.excluded,2);
+    assert.equal(preview.contextFiles,0);
+    assert.equal(preview.input.match(/new mode 100755/g)?.length,2);
+  };
+  await check();
+  runGitSetup(["add","."],cwd);
+  await check();
+  runGitSetup(["commit","-m","executable"],cwd);
+  await check({base:"HEAD~1"});
+  fs.chmodSync(binary,0o644);
+  fs.appendFileSync(binary,"changed");
+  assert.match(await call("review",{cwd,preview:true},true),/Incomplete/);
+});
+
+test("workspace reviews let the reviewer read unchanged code and all 284 new files in one turn", integration, async t => {
+  const dir = makeTempDir();
+  const receipt = path.join(dir,"receipt");
+  const log = path.join(dir,"tree");
+  const {cwd,call} = client(t,{RECEIPT:receipt,DIRECTORY_LOG:log,READ_CONTEXT:'["caller.js","new-283.js"]'});
+  fs.writeFileSync(path.join(cwd,"caller.js"),"unchanged caller");
+  fs.writeFileSync(path.join(cwd,".gitignore"),"local-secret*\n");
+  fs.writeFileSync(path.join(cwd,"local-secret"),"private fixture");
+  fs.symlinkSync("local-secret",path.join(cwd,"excluded-link"));
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  for (let i=0;i<284;i++) fs.writeFileSync(path.join(cwd,"new-"+i+".js"),"new entry "+i);
+  fs.writeFileSync(path.join(cwd,"new-0.js"),"a".repeat(530_000));
+  const opts = {cwd,sessionId:"case"};
+  const preview = await call("review",{...opts,preview:true});
+  assert.equal(preview.fileCount,284);
+  assert.equal(preview.contextFiles,286);
+  assert.equal(preview.excluded,1);
+  assert.equal(preview.inputMode,"self-collect");
+  assert.ok(preview.materialBytes > 512*1024 && preview.previewBytes < 1024);
+  assert.match(await call("review",{...opts,snapshotOnly:true},true),/Incomplete/);
+  const changed = path.join(cwd,"new-54.js");
+  fs.appendFileSync(changed,"changed");
+  const submit = {...opts,snapshotDigest:preview.snapshotDigest,background:false};
+  assert.match(await call("review",submit,true),/changed/);
+  fs.writeFileSync(changed,"new entry 54");
+  assert.equal(fs.existsSync(receipt),false);
+  const review = await call("review",submit);
+  assert.equal(review.digest,preview.snapshotDigest);
+  assert.equal(review.reads,4);
+  assert.match(review.response,/unchanged caller/);
+  assert.match(review.response,/new entry 283/);
+  assert.doesNotMatch(review.response,/private fixture|excluded-link|local-secret/);
+  assert.equal(fs.existsSync(fs.readFileSync(log,"utf8")),false);
+  assert.equal(fs.readFileSync(receipt,"utf8"),"received\n");
+});
+
+test("branch reads use the pinned commit and workspace consultations follow local edits", integration, async t => {
+  const {cwd,call} = client(t,{READ_CONTEXT:'["app.txt","lib.txt"]'});
+  const app = path.join(cwd,"app.txt");
+  fs.writeFileSync(app,"base");
+  fs.writeFileSync(path.join(cwd,"lib.txt"),"unchanged library");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(app,"published");
+  runGitSetup(["commit","-am","feature"],cwd);
+  fs.writeFileSync(app,"local work");
+  const branch = await call("adversarial_review",{cwd,base:"HEAD~1",background:false});
+  assert.match(branch.response,/published/);
+  assert.match(branch.response,/unchanged library/);
+  assert.doesNotMatch(branch.response,/local work/);
+  const task = {cwd,prompt:"trace this",background:false};
+  assert.doesNotMatch((await call("task",task)).response,/unchanged library/);
+  const local = await call("task",{...task,readWorkspace:true});
+  assert.match(local.response,/local work/);
+  const other = await call("task",{...task,readWorkspace:true,prompt:"different question"});
+  assert.notEqual(local.digest,other.digest);
+  assert.match(await call("task",{...task,readWorkspace:true,purpose:"transfer"},true),/consultations/);
+});
+
+test("workspace tasks exclude encoded files whose raw bytes look like UTF-8", integration, async t => {
+  const {cwd,call} = client(t,{READ_CONTEXT:'["plain"]'});
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"*.legacy working-tree-encoding=ISO-8859-1\n");
+  fs.writeFileSync(path.join(cwd,"plain"),"current text");
+  const bytes = Buffer.from([0xc3,0xa9,0x0a]);
+  fs.writeFileSync(path.join(cwd,"tracked.legacy"),bytes);
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(path.join(cwd,"new.legacy"),bytes);
+  const result = await call("task",{cwd,readWorkspace:true,prompt:"inspect",background:false});
+  assert.equal(result.contextFiles,2);
+  assert.equal(result.excluded,2);
+  assert.match(result.response,/current text/);
+  assert.doesNotMatch(result.response,/(?:tracked|new)\.legacy/);
+  // An untracked file has no Git-decoded patch to review instead.
+  assert.match(await call("review",{cwd,preview:true},true),/Incomplete/);
+  runGitSetup(["add","new.legacy"],cwd);
+  const staged = await call("review",{cwd,preview:true});
+  assert.ok(staged.input.includes("+" + bytes.toString("latin1")));
+  assert.equal(staged.contextFiles,4);
+});
+
+test("workspace tasks only publish current files even when the index hides a change", integration, async t => {
+  const {cwd,call} = client(t,{READ_CONTEXT:'["config","local","new"]'});
+  const write = (file,content) => fs.writeFileSync(path.join(cwd,file),content);
+  write("config","old staged value");
+  write("local","stale index");
+  write("deleted","only in Git");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["update-index","--assume-unchanged","local"],cwd);
+  write("local","current local");
+  write("config","sanitized");
+  write("new","untracked text");
+  fs.unlinkSync(path.join(cwd,"deleted"));
+  for (const purpose of ["consult","patch"]) {
+    const result = await call("task",{cwd,purpose,readWorkspace:true,prompt:"inspect",background:false});
+    assert.equal(result.contextFiles,3);
+    assert.match(result.response,/sanitized.*current local.*untracked text/);
+    assert.doesNotMatch(result.response,/changes\.txt|deleted|stale index|old staged value|only in Git/);
+  }
+  const review = await call("review",{cwd,background:false});
+  assert.match(review.response,/old staged value/);
+  assert.match(review.response,/only in Git/);
+});
+
+test("workspace collection cannot hide a CLI error or lose a result when cleanup fails", integration, async t => {
+  const scratch = makeTempDir();
+  const preload = path.join(scratch,"preload.mjs");
+  fs.writeFileSync(preload,`import fs from "node:fs";
+    import path from "node:path";
+    const remove = fs.promises.rm;
+    fs.promises.rm = async (dir,opts) => {
+      if (path.basename(dir).startsWith("antigravity-review-")) throw new Error("fixture cleanup failure");
+      return remove(dir,opts);
+    };`);
+  for (const error of [null,"transport failed","Individual quota reached. Resets in 16m51s."]) {
+    const {cwd,call} = client(t,{TMPDIR:scratch,NODE_OPTIONS:'--import="' + preload + '"',
+      ...(error ? {FIXTURE_FAILURE:JSON.stringify({error})} : {})});
+    for (const name of ["a","b","c"]) fs.writeFileSync(path.join(cwd,name),name);
+    if (!error) {
+      const failure = await call("review",{cwd,snapshotDigest:"a".repeat(64)},true);
+      assert.match(failure,/snapshot changed.*Could not remove/);
+    }
+    const output = await call("review",{cwd,background:false},Boolean(error));
+    const result = error ? JSON.parse(output) : output;
+    assert.match(result.cleanupWarning,/private review copy/);
+    if (error) assert.match(result.error,error.includes("quota") ? /quota.*16m51s/ : /unsuccessful/);
+    else assert.equal(result.status,"completed");
+  }
+});
+
+test("workspace continuations without a prompt use the newly authorized files", integration, async t => {
+  const {cwd,call} = client(t,{READ_CONTEXT:'["file"]'});
+  const first = await call("task",{cwd,purpose:"consult",prompt:"prior work",background:false});
+  fs.writeFileSync(path.join(cwd,"file"),"current implementation");
+  const next = {cwd,conversationId:first.conversationId,background:false};
+  const withFiles = await call("task",{...next,readWorkspace:true});
+  assert.match(withFiles.response,/current implementation/);
+  assert.doesNotMatch(withFiles.response,/only the prior evidence/);
+  const plain = await call("task",next);
+  assert.match(plain.response,/only the prior evidence/);
+  assert.doesNotMatch(plain.response,/current implementation/);
+});
+
+test("workspace consultations stop before submission when a driver masks a clean checkout", integration, async t => {
+  const receipt = path.join(makeTempDir(),"receipt");
+  const {cwd,call} = client(t,{RECEIPT:receipt});
+  fs.writeFileSync(path.join(cwd,"file"),"private");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["config","diff.external","custom-diff"],cwd);
+  const args = {cwd,purpose:"consult",prompt:"inspect",readWorkspace:true,background:false};
+  assert.match(await call("task",args,true),/filter or diff driver/);
+  assert.equal(fs.existsSync(receipt),false);
+});
+
+test("workspace task continuations cannot overlap during Git collection", integration, async t => {
+  const {cwd,call,request} = client(t);
+  const first = await call("task",{cwd,purpose:"consult",prompt:"first",background:false});
+  const submit = () => request("tools/call",{name:"antigravity_task",arguments:{
+    cwd,conversationId:first.conversationId,prompt:"STALL",readWorkspace:true
+  }});
+  const replies = await Promise.all([submit(),submit()]);
+  const launches = replies.filter(reply => !reply.isError).map(reply => JSON.parse(reply.content[0].text));
+  try {
+    assert.equal(launches.length,1);
+    assert.match(replies.find(item => item.isError).content[0].text,/busy/);
+  } finally {
+    for (const {jobId} of launches) await call("cancel",{cwd,jobId});
+  }
+});
+
+test("workspace staging stays outside a checkout with a nested temp directory", integration, async t => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const temp = path.join(cwd,"temp");
+  fs.mkdirSync(temp);
+  fs.writeFileSync(path.join(cwd,"file"),"approved");
+  const {call} = client(t,{TMPDIR:temp});
+  const preview = await call("review",{cwd,preview:true});
+  const result = await call("review",{cwd,snapshotDigest:preview.snapshotDigest,background:false});
+  assert.equal(result.status,"completed");
+  assert.deepEqual(fs.readdirSync(temp),[]);
+  const other = makeTempDir();
+  initGitRepo(other);
+  fs.writeFileSync(path.join(other,"file"),"different project");
+  const job = await call("review",{cwd:other,focus:"STALL"});
+  try {
+    const state = await call("review",{cwd,preview:true});
+    assert.equal(state.fileCount,1);
+    assert.deepEqual(fs.readdirSync(temp),[]);
+  } finally { await call("cancel",{cwd:other,jobId:job.jobId}); }
+});
+
+test("workspace collection uses system temp if the configured path is stale",integration,async t => {
+  const temp = path.join(makeTempDir(),"missing");
+  const {cwd,call} = client(t,{TMPDIR:temp});
+  fs.writeFileSync(path.join(cwd,"small"),"change");
+  assert.equal((await call("setup",{cwd})).status,"ready");
+  assert.equal((await call("review",{cwd,preview:true})).fileCount,1);
+  fs.writeFileSync(temp,"a file");
+  assert.equal((await call("review",{cwd,preview:true})).fileCount,1);
+  assert.equal((await call("task",{cwd,prompt:"check",background:false})).status,"completed");
+  assert.equal((await call("review",{cwd,snapshotOnly:true,background:false})).status,"completed");
+});
+
+test("workspace review rejects overlapping projects before naming a conversation",integration,async t => {
+  const log = path.join(makeTempDir(),"terminal");
+  const temp = makeTempDir();
+  const {bin,cwd,call} = client(t,{TMPDIR:temp,TERMINAL_LOG:log,EARLY_EXIT:"1"});
+  fs.writeFileSync(path.join(cwd,"file"),"selected");
+  fs.mkdirSync(path.join(bin,".gemini","antigravity-cli"),{recursive:true});
+  const directory = path.join(bin,".gemini","config","projects");
+  fs.mkdirSync(directory,{recursive:true});
+  const resources = [cwd,temp].map(folder => ({folderUri:pathToFileURL(folder).href}));
+  fs.writeFileSync(path.join(directory,"fixture.json"),JSON.stringify({id:"fixture",projectResources:{resources}}));
+  assert.match(await call("review",{cwd,background:false},true),/outside the Antigravity project/);
+  assert.equal(fs.existsSync(log),false);
+});
+
+test("workspace review denies every local root in an attached project", integration, async t => {
+  const root = fs.realpathSync.native(makeTempDir());
+  const cwd = path.join(root,"project");
+  const sibling = path.join(root,"second");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(sibling);
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd,"file"),"selected");
+  const {bin,call} = client(t,{EXPECT_PROJECT:"fixture",EXPECT_DENIED_ROOTS:JSON.stringify([cwd,root,sibling])});
+  const directory = path.join(bin,".gemini","config","projects");
+  fs.mkdirSync(directory,{recursive:true});
+  const resources = [{folderUri:pathToFileURL(root).href,gitFolder:{folderUri:pathToFileURL(sibling).href}}];
+  fs.writeFileSync(path.join(directory,"fixture.json"),JSON.stringify({id:"fixture",projectResources:{resources}}));
+  const result = await call("review",{cwd,background:false});
+  assert.equal(result.projectId,"fixture");
+});
+
+test("workspace excludes masked context and blocks globally filtered overlays", integration, async t => {
+  const config = path.join(makeTempDir(),"global");
+  fs.writeFileSync(config,'[filter "mask"]\n clean = sed s/private/redacted/g\n');
+  const prior = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = config;
+  let fixture;
+  try { fixture = client(t,{READ_CONTEXT:'["public.js"]'}); }
+  finally { process.env.GIT_CONFIG_GLOBAL = prior; }
+  const {cwd,call} = fixture;
+  const file = path.join(cwd,"public.js");
+  fs.writeFileSync(file,"base");
+  fs.writeFileSync(path.join(cwd,"private.txt"),"private value");
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"private.txt diff=masked\n*.dat filter=mask\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  runGitSetup(["config","diff.masked.textconv","cat"],cwd);
+  fs.writeFileSync(file,"worktree");
+  const local = await call("review",{cwd,background:false});
+  assert.equal(local.excluded,1);
+  assert.doesNotMatch(local.response,/private.txt/);
+  runGitSetup(["commit","-am","worktree"],cwd);
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"");
+  const priorIndex = fs.readFileSync(path.join(cwd,".git","index"));
+  const hook = path.join(cwd,".git","hooks","post-index-change");
+  writeExecutable(hook,"#!/bin/sh\ntouch unexpected-hook\n");
+  const branch = await call("review",{cwd,base:"HEAD~1",background:false});
+  fs.unlinkSync(hook);
+  assert.deepEqual(fs.readFileSync(path.join(cwd,".git","index")),priorIndex);
+  assert.equal(fs.existsSync(path.join(cwd,"unexpected-hook")),false);
+  assert.equal(branch.excluded,1);
+  assert.doesNotMatch(branch.response,/private.txt/);
+  const filtered = path.join(cwd,"filtered.dat");
+  fs.writeFileSync(filtered,"private");
+  assert.match(await call("review",{cwd,preview:true},true),/filter/);
+  assert.match(await call("task",{cwd,prompt:"test",readWorkspace:true},true),/filter/);
+  runGitSetup(["add","filtered.dat"],cwd);
+  runGitSetup(["commit","-m","filtered"],cwd);
+  fs.writeFileSync(filtered,"private revision");
+  assert.match(await call("review",{cwd,preview:true},true),/filter/);
+});
+
+test("workspace rejects an unstaged save after Git emits its patch", integration, async t => {
+  const bin = makeTempDir();
+  writeExecutable(path.join(bin,"git"),`#!/bin/sh
+case " $* " in
+  *" --cached "*) ;;
+  *" --patch "*) "$FIXTURE_GIT" "$@" || exit 1
+    echo latest-version > file.txt
+    exit 0 ;;
+esac
+exec "$FIXTURE_GIT" "$@"`);
+  const {cwd,call} = client(t,{PATH:bin});
+  fs.writeFileSync(path.join(cwd,"file.txt"),"base");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(path.join(cwd,"file.txt"),"unsaved");
+  assert.match(await call("review",{cwd,preview:true},true),/Incomplete/);
+  assert.equal(fs.readFileSync(path.join(cwd,"file.txt"),"utf8"),"latest-version\n");
+});
+
+test("self-collection rejects missing changes, outside reads and write tools", integration, async t => {
+  for (const env of [{SKIP_DIFF:"yes"},{READ_PATH:"../private"},{READ_TOOL:"write_file"}]) {
+    const {cwd,call} = client(t,env);
+    for (const name of ["a","b","c"]) fs.writeFileSync(path.join(cwd,name),name);
+    const result = JSON.parse(await call("review",{cwd,background:false},true));
+    assert.equal(result.status,"failed");
+    assert.match(result.error,/did not read|outside|Unexpected tool/);
+  }
+});
+
+test("workspace self-collection accounts for the focus plus the Git material",integration,async t => {
+  const {cwd,call} = client(t);
+  fs.writeFileSync(path.join(cwd,"new"),"a".repeat(210*1024));
+  const opts = {cwd,focus:"b".repeat(320*1024)};
+  const preview = await call("review",{...opts,preview:true});
+  assert.equal(preview.inputMode,"self-collect");
+  assert.ok(preview.materialBytes>512*1024 && preview.previewBytes<512*1024);
+  const result = await call("review",{...opts,snapshotDigest:preview.snapshotDigest,background:false});
+  assert.equal(result.reads,1);
+});
+
+test("workspace search validates directory aliases even on tools with optional paths",integration,async t => {
+  for (const [tool,params,ok] of [
+    ["list_directory",{dir_path:"repo"},true],["find_by_name",{search_dir:"."},true],
+    ["grep_search",{DirPaths:["repo","."]},true],
+    ["glob",{dir_path:"../outside",pattern:"*.js"},false],
+    ["grep",{search_dir:"../outside"},false],["glob",{dir_paths:["repo","../outside"]},false]
+  ]) {
+    const {cwd,call} = client(t,{READ_TOOL:tool,READ_ARGS:JSON.stringify(params),READ_CONTEXT:'["small"]'});
+    fs.writeFileSync(path.join(cwd,"small"),"change");
+    const result = await call("review",{cwd,background:false},!ok);
+    if (ok) assert.equal(result.status,"completed");
+    else assert.match(JSON.parse(result).error,/Invalid file path|outside the private review/);
+  }
+});
+
+test("workspace search rejects missing directories and unsafe globs",integration,async t => {
+  for (const [tool,params] of [
+    ["list_dir",{}],["find_by_name",[]],["glob",{pattern:"/other/*"}],
+    ["glob",{pattern:"{../private,src}"}],["glob",{pattern:"!../private"}],["glob",{pattern:"~user/file"}],
+    ["grep_search",{SearchPath:".",Includes:["../other/*"]}],["grep",{Glob:"C:\\other\\*.js"}]
+  ]) {
+    const {cwd,call} = client(t,{READ_TOOL:tool,READ_ARGS:JSON.stringify(params),READ_CONTEXT:'["small"]'});
+    fs.writeFileSync(path.join(cwd,"small"),"change");
+    const result = JSON.parse(await call("review",{cwd,background:false},true));
+    assert.match(result.error,/Unscoped|Invalid review tool|Unsafe file search/);
+  }
+});
+
+test("branch diffs ignore a local binary attribute on a committed text change", integration, async t => {
+  const {cwd,call} = client(t);
+  const file = path.join(cwd,"app.txt");
+  fs.writeFileSync(file,"old\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(file,"updated\n");
+  runGitSetup(["commit","-am","tip"],cwd);
+  const args = {cwd,preview:true,base:"HEAD~1"};
+  const clean = await call("review",args);
+  fs.writeFileSync(path.join(cwd,".gitattributes"),"app.txt -diff\n");
+  const dirty = await call("review",args);
+  assert.equal(dirty.snapshotDigest,clean.snapshotDigest);
+  for (const name of ["review","adversarial_review"]) {
+    const preview = await call(name,{...args,snapshotOnly:true});
+    assert.match(preview.input,/\+updated/);
+    assert.doesNotMatch(preview.input,/Bin [0-9]/);
+  }
+});
+
+test("snapshot-only branch review checks committed masking rules after a local override",integration,async t => {
+  const {cwd,call} = client(t);
+  const attr = path.join(cwd,".gitattributes");
+  fs.writeFileSync(attr,"masked.txt diff=private\n");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","base"],cwd);
+  fs.writeFileSync(path.join(cwd,"masked.txt"),"private");
+  runGitSetup(["add","."],cwd);
+  runGitSetup(["commit","-m","change"],cwd);
+  fs.writeFileSync(attr,"");
+  runGitSetup(["config","diff.private.textconv","cat"],cwd);
+  for (const snapshotOnly of [true,false]) {
+    assert.match(await call("review",{cwd,snapshotOnly,preview:true,base:"HEAD~1"},true),/filter or diff/);
+  }
 });
 
 test("working tree snapshots preserve Git status columns and final diff whitespace", integration, async t => {
@@ -437,7 +999,7 @@ case " $* " in
   *" --cached "*) ;;
   *" --patch "*)
     "$FIXTURE_GIT" "$@" || exit 1
-    : > .git/info/attributes
+    : > "\${GIT_DIR:-.git}/info/attributes"
     exit 0 ;;
 esac
 exec "$FIXTURE_GIT" "$@"
@@ -454,6 +1016,7 @@ exec "$FIXTURE_GIT" "$@"
     const attributes = path.join(cwd,".git/info/attributes");
     fs.writeFileSync(attributes,branch ? "note.txt diff=mask\n" : "note.txt filter=mask\n");
     assert.match(await call("review",branch ? {cwd,base:"HEAD~1"} : {cwd},true),/sanitized/);
+    assert.equal(fs.readFileSync(attributes,"utf8"),"");
   });
 }
 
@@ -695,6 +1258,33 @@ test("concurrent first connections share a worker and a bounded history", integr
   for (let i = 0; i < 9; i++) await two.call("task", { ...args, prompt: "task " + i, background: false });
   assert.equal((await one.call("status", args)).jobs.length, 10);
   assert.equal((await two.call("status", { ...args, all: true })).jobs.length, 11);
+});
+
+test("status reports only scoped CLI activity without sending another prompt", integration, async t => {
+  const receipt = path.join(makeTempDir(), "receipt");
+  const {cwd, call} = client(t, {RECEIPT:receipt, STREAM_PROGRESS:"1"});
+  const scope = {cwd, sessionId:"progress"};
+  const launch = await call("task", {...scope, prompt:"STALL", purpose:"consult"});
+  const args = {...scope, jobId:launch.jobId};
+  try {
+    await waitForReceipt(receipt);
+    const deadline = Date.now() + 5000;
+    let current;
+    do {
+      current = await call("status", {...args, wait:true, timeoutMs:50});
+    } while (current.activity?.updates !== 2 && Date.now() < deadline);
+    assert.equal(current.status, "running");
+    assert.equal(current.phase, "awaiting-response");
+    assert.ok(Number.isFinite(Date.parse(current.activity.lastUpdateAt)));
+    assert.deepEqual(current.activity, {stage:"response", updates:2, lastUpdateAt:current.activity.lastUpdateAt});
+    const poll = await call("result", {...args, timeoutMs:0});
+    assert.deepEqual(poll.activity, current.activity);
+    assert.ok(poll.elapsedMs >= current.elapsedMs);
+    assert.doesNotMatch(JSON.stringify([current, poll]), /private partial output|private diagnostics|text_delta|thinking/);
+    assert.equal(fs.readFileSync(receipt,"utf8"), "received\n");
+  } finally {
+    await call("cancel", args);
+  }
 });
 
 test("cancelled named result polls leave the original job running", integration, async t => {
@@ -953,14 +1543,19 @@ test("a fresh background Rescue blocks implicit resume but leaves an idle explic
   const {cwd, call} = client(t);
   const args = {cwd, sessionId:"scope"};
   const first = await call("task", {...args, prompt:"first", purpose:"consult", background:false});
-  const active = await call("task", {...args, prompt:"STALL", purpose:"consult"});
-  assert.deepEqual(await call("resume_candidate", args), {available:false, busy:true, jobId:active.jobId});
-  assert.match(await call("task", {...args, resume:true}, true), /busy/);
-  assert.deepEqual(await call("resume_candidate", {...args, sessionId:"other"}), {available:false});
-  const next = await call("task", {...args, conversationId:first.conversationId, background:false});
-  assert.equal(next.conversationId, first.conversationId);
-  await call("cancel", {...args, jobId:active.jobId});
-  assert.equal((await call("resume_candidate", args)).available, true);
+  for (const resumable of [undefined,false]) {
+    const active = await call("task", {...args, prompt:"STALL", purpose:"consult", resumable});
+    try {
+      assert.deepEqual(await call("resume_candidate", args), {available:false, busy:true, jobId:active.jobId});
+      assert.match(await call("task", {...args, resume:true}, true), /busy/);
+      assert.deepEqual(await call("resume_candidate", {...args, sessionId:"other"}), {available:false});
+      const next = await call("task", {...args, conversationId:first.conversationId, background:false});
+      assert.equal(next.conversationId, first.conversationId);
+    } finally {
+      await call("cancel", {...args, jobId:active.jobId});
+    }
+    assert.equal((await call("resume_candidate",args)).conversationId,first.conversationId);
+  }
 });
 
 test("a replacement worker cannot spend a previous Stop approval", integration, async t => {
